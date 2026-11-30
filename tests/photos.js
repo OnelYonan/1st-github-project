@@ -16,7 +16,7 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAGElEQVR
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const errors = []; page.on('pageerror', e => errors.push(e.message)); page.on('dialog', d => d.accept());
   const go = async h => { await page.goto(URL + h); await page.waitForSelector('.page-head, .map-screen'); };
-  const raw = () => page.evaluate(() => new Promise(r => { const q = indexedDB.open('bizhub'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('bizhub.v1'); g.onsuccess = () => r(g.result); }; }));
+  const raw = async () => { await page.waitForTimeout(250); return page.evaluate(() => new Promise(r => { const q = indexedDB.open('bizhub'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('bizhub.v1'); g.onsuccess = () => r(g.result); }; })); };
 
   await page.goto(URL); await page.waitForSelector('.page-head');
   await page.click('button:has-text("Load sample data")'); await page.waitForTimeout(300);

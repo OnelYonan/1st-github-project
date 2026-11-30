@@ -107,8 +107,8 @@ const DEFAULT_SETTINGS = {
   cleanerPct: 20, salesPct: 25, salesScope: 'first',
   tplInvoice: 'Hi {first}, here is invoice {number} from {business} for {total}, due {due}.\n\n{items}\n\n{pay}\n\nThank you!\n{signature}',
   tplReminder: 'Hi {first}, a friendly reminder that invoice {number} for {balance} was due {due}.\n\n{pay}\n\nIf you have already paid, please ignore this message. Thank you!\n{signature}',
-  tplQuote: 'Hi {first}, thanks for the opportunity! Here is your quote from {business} for {total}, valid until {valid}.\n\n{business} quote {number}, tap to view and approve:\n{link}\n\n{signature}',
-  tplQuoteFollow: 'Hi {first}, just following up on your quote for {total}. Any questions? Reply any time and we can get you on the schedule.\n\n{business} quote {number}:\n{link}\n\n{signature}',
+  tplQuote: 'Hi {first}, thanks for the opportunity! Here is your quote from {business} for {total}, valid until {valid}.\n\n{brand} quote {number}, tap to view and approve:\n{link}\n\n{signature}',
+  tplQuoteFollow: 'Hi {first}, just following up on your quote for {total}. Any questions? Reply any time and we can get you on the schedule.\n\n{brand} quote {number}:\n{link}\n\n{signature}',
   tplAppt: 'Hi {first}, this is {business} confirming your appointment on {date}{time}. See you then!',
   tplOnWay: 'Hi {first}, this is {business}. We are on our way and should arrive in about 20 minutes.',
   tplReview: 'Hi {first}, thanks again for choosing {business}! If you were happy with the work, a quick review would mean a lot to us: {review}',
@@ -132,6 +132,7 @@ function normalize(d) {
     if (!Array.isArray(out[k])) out[k] = b[k];
   const OLD_TPL = { tplQuote: 'Hi {first}, thanks for the opportunity! Here is quote {number} from {business} for {total}, valid until {valid}.\n\nView it and approve online: {link}\n\n{signature}',
     tplQuoteFollow: 'Hi {first}, just following up on quote {number} for {total}. Any questions? Reply any time and we can get you on the schedule.\n{signature}' };
+  OLD_TPL.tplQuote3 = 'Hi {first}, thanks for the opportunity! Here is your quote from {business} for {total}, valid until {valid}.\n\n{business} quote {number}, tap to view and approve:\n{link}\n\n{signature}'; OLD_TPL.tplQuoteFollow3 = 'Hi {first}, just following up on your quote for {total}. Any questions? Reply any time and we can get you on the schedule.\n\n{business} quote {number}:\n{link}\n\n{signature}';
   OLD_TPL.tplQuote2 = 'Hi {first}, thanks for the opportunity! Here is quote {number} from {business} for {total}, valid until {valid}.\n\n{items}\n\nJust reply to let me know if you would like to go ahead and we will get you booked in.\n{signature}';
   for (const [k, v] of Object.entries(OLD_TPL)) { const key = k.replace(/\d$/, ''); if (out.settings[key] === v) out.settings[key] = DEFAULT_SETTINGS[key]; }
   out.subscriptions.forEach(p => { if (!p.terms && (p.signature || p.status === 'sent')) p.terms = out.settings.planTerms || BH.DEFAULT_TERMS_V1; });
@@ -232,7 +233,14 @@ async function restoreSnapshot(key) {
   refresh(); go('#/dashboard'); toast(`Restored your data from ${fmtDate(key.slice(5))}`);
 }
 let saveChain = Promise.resolve();
+let saveTimer = 0;
+/** Saves are batched (a big business is many MB): changes in quick succession are written once. */
 function save() {
+  if (typeof scheduleSync === 'function') scheduleSync();
+  clearTimeout(saveTimer); saveTimer = setTimeout(flushSave, 120);
+}
+function flushSave() {
+  clearTimeout(saveTimer); saveTimer = 0;
   const snapshot = JSON.stringify(db);
   if (storageMode === 'local') {
     try { localStorage.setItem(KEY, snapshot); }
@@ -240,10 +248,24 @@ function save() {
     return;
   }
   saveChain = saveChain.then(() => idb.set(KEY, snapshot)).catch(() => toast('Could not save your last change — please download a backup from Settings.'));
-  if (typeof scheduleSync === 'function') scheduleSync();
 }
+// never lose the last change: write right away when the app is hidden or closed
+const flushIfPending = () => { if (saveTimer) flushSave(); };
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushIfPending(); });
+window.addEventListener('pagehide', flushIfPending);
 
-const byId = (coll, id) => db[coll].find(x => x.id === id);
+/* Instant lookup by id (thousands of customers stay fast). Each hit is checked against the live
+ * list, and the index rebuilds itself whenever the list was replaced, grew, shrank or reordered. */
+const idIndex = new Map();
+function byId(coll, id) {
+  const arr = db[coll]; if (!arr || id == null) return undefined;
+  let ix = idIndex.get(coll);
+  if (!ix || ix.arr !== arr || ix.len !== arr.length) { ix = { arr, len: arr.length, map: new Map() }; arr.forEach((x, i) => x && ix.map.set(x.id, i)); idIndex.set(coll, ix); }
+  const i = ix.map.get(id);
+  if (i !== undefined && arr[i]?.id === id) return arr[i];
+  if (i !== undefined || arr.length < 50) { idIndex.delete(coll); return arr.find(x => x.id === id); } // moved: rebuild next time
+  return undefined;
+}
 const cust = id => byId('customers', id);
 const custName = id => cust(id)?.name || '—';
 
@@ -259,7 +281,7 @@ function nextNumber(kind) {
 function fillTemplate(key, vars) {
   const s = db.settings;
   const pay = [s.paymentInstructions, s.paymentLink && `Pay online: ${s.paymentLink}`].filter(Boolean).join('\n');
-  const all = { business: s.businessName || 'us', signature: [s.ownerName || s.businessName, s.businessName && s.ownerName ? s.businessName : '', s.phone].filter(Boolean).join('\n'),
+  const all = { business: s.businessName || 'us', brand: s.businessName || 'Your', signature: [s.ownerName || s.businessName, s.businessName && s.ownerName ? s.businessName : '', s.phone].filter(Boolean).join('\n'),
     pay, review: s.reviewLink || '', ...vars };
   return String(s[key] || DEFAULT_SETTINGS[key] || '').replace(/\{(\w+)\}/g, (m, k) => all[k] ?? '').replace(/\n{3,}/g, '\n\n').trim();
 }
@@ -1045,9 +1067,11 @@ async function gh(path, opts = {}, cfg = syncCfg()) {
   let res;
   try {
     res = await fetch((cfg.api || 'https://api.github.com') + path, { cache: 'no-store', ...opts,
-      headers: { Authorization: `Bearer ${cfg.token}`, Accept: 'application/vnd.github+json', ...(opts.body ? { 'Content-Type': 'application/json' } : {}) } });
+      headers: { Authorization: `Bearer ${cfg.token}`, Accept: 'application/vnd.github+json', ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(opts.headers || {}) } });
   } catch { throw new Error('Could not reach GitHub. Check your internet connection.'); }
+  if (res.status === 304) return { notModified: true };
   const d = await res.json().catch(() => ({}));
+  if (res.ok && res.headers.get('ETag')) d._etag = res.headers.get('ETag');
   if (res.status === 401) throw new Error('GitHub didn’t accept the sync token. It may have expired: make a new one in Settings → Data & backup.');
   if (res.status === 404) throw new Error('The synced copy wasn’t found on GitHub (was it deleted?). Turn sync off and on again.');
   if (!res.ok) throw new Error(d.message || `GitHub error ${res.status}`);
@@ -1103,8 +1127,10 @@ function stampChanges(base) {
     for (const x of list) if (x?.id && old.get(x.id) !== J(x)) x._u = now;
   }
 }
-let syncBusy = false, syncAgain = false, syncTimer = 0, syncQuiet = false;
-const scheduleSync = (ms = 3000) => { if (!syncOn() || syncQuiet) return; clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(), ms); };
+let syncBusy = false, syncAgain = false, syncTimer = 0, syncQuiet = false, syncChecked = false; // syncChecked: did a full compare since the app opened
+const setDirty = v => { try { v ? localStorage.setItem('bizhub.syncDirty', '1') : localStorage.removeItem('bizhub.syncDirty'); } catch { /* ignore */ } };
+const isDirty = () => { try { return !!localStorage.getItem('bizhub.syncDirty'); } catch { return true; } };
+const scheduleSync = (ms = 3000) => { if (!syncOn() || syncQuiet) return; setDirty(true); clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(), ms); };
 function quietSave() { syncQuiet = true; try { save(); } finally { syncQuiet = false; } }
 function showSyncState() {
   const el = $('.js-sync-state'); if (!el) return;
@@ -1120,22 +1146,32 @@ async function syncNow(manual = false) {
   syncBusy = true; showSyncState();
   let changed = false;
   try {
-    const cfg = syncCfg();
-    const g = await gh(`/gists/${cfg.gist}`);
-    const f = g.files?.[SYNC_FILE];
-    let remote = null;
-    if (f) {
-      const txt = f.truncated ? await (await fetch(f.raw_url, { cache: 'no-store' })).text() : f.content;
-      if (txt?.trim()) remote = (await BH.openSealed(txt.trim(), cfg.key)).db;
-    }
+    const cfg = syncCfg(), dirty = isDirty();
     const baseTxt = await idb.get('sync:base').catch(() => null);
     const base = baseTxt ? JSON.parse(baseTxt) : null;
+    // "Has anything changed since last time?" costs almost nothing when the answer is no.
+    let g;
+    try { g = await gh(`/gists/${cfg.gist}`, base && cfg.etag ? { headers: { 'If-None-Match': cfg.etag } } : {}); }
+    catch (e) { if (!cfg.etag || /token|found/.test(e.message)) throw e; cfg.etag = ''; g = await gh(`/gists/${cfg.gist}`); } // quick check refused: plain download
+    let remote = null;
+    if (g.notModified) {
+      if (!dirty && syncChecked) { syncCfg().lastSync = Date.now(); syncCfg().error = ''; quietSave(); return false; }
+      remote = base; // the cloud copy is what we last synced
+    } else {
+      const f = g.files?.[SYNC_FILE];
+      if (f) {
+        const txt = f.truncated ? await (await fetch(f.raw_url, { cache: 'no-store' })).text() : f.content;
+        if (txt?.trim()) remote = (await BH.openSealed(txt.trim(), cfg.key)).db;
+      }
+      cfg.etag = g._etag || '';
+    }
     stampChanges(base);
     const localTxt = JSON.stringify(syncable(db)), local = JSON.parse(localTxt);
     const merged = remote ? mergeAll(base || {}, local, remote) : local;
     const mergedTxt = JSON.stringify(merged);
     if (!remote || mergedTxt !== JSON.stringify(remote)) {
-      await gh(`/gists/${cfg.gist}`, { method: 'PATCH', body: JSON.stringify({ files: { [SYNC_FILE]: { content: await BH.seal({ v: 1, at: new Date().toISOString(), db: merged }, cfg.key) } } }) });
+      const up = await gh(`/gists/${cfg.gist}`, { method: 'PATCH', body: JSON.stringify({ files: { [SYNC_FILE]: { content: await BH.seal({ v: 1, at: new Date().toISOString(), db: merged }, cfg.key) } } }) });
+      cfg.etag = up._etag || '';
     }
     if (mergedTxt !== localTxt) {
       // something changed here while we were syncing, or a form is open: apply next time
@@ -1145,6 +1181,8 @@ async function syncNow(manual = false) {
       changed = true;
     }
     await idb.set('sync:base', mergedTxt);
+    if (JSON.stringify(syncable(db)) === mergedTxt) setDirty(false);
+    syncChecked = true;
     syncCfg().lastSync = Date.now(); syncCfg().error = '';
     quietSave();
     if (changed) render();
@@ -3401,6 +3439,66 @@ function connectStripeWizard() {
       return false;
     } });
 }
+/** Guided setup for texting from the app: Twilio number → your server → connected. */
+function textingWizard() {
+  const s = db.settings, hasServer = stripeOn() && s.stripeStatus;
+  if (!s.stripeToken) { s.stripeToken = newToken(); save(); }
+  const copy = (val, label = 'Copy') => `<button type="button" class="btn btn-sm js-wcopy" data-v="${esc(val)}">${icon('share')}${label}</button>`;
+  const hook = hasServer ? serverBase() + '/twilio/inbound' : '';
+  const twilioStep = `<li><div class="wz-h">Get a business texting number (Twilio)</div>
+      <div class="muted small">Sign up, then <b>buy a phone number</b> with SMS in your area (about $1.15 USD a month, plus about 1¢ a text). Add a payment method to upgrade from the free trial: trial accounts can only text numbers you verify. Then copy your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</div>
+      <div class="row"><a class="btn btn-sm" href="https://www.twilio.com/try-twilio" target="_blank" rel="noopener">Create Twilio account ↗</a><a class="btn btn-sm" href="https://console.twilio.com/us1/develop/phone-numbers/manage/search?isoCountry=CA&capabilities[smsEnabled]=true" target="_blank" rel="noopener">Buy a number ↗</a></div></li>`;
+  const body = hasServer ? `
+    <p class="muted small" style="margin-top:0">Your server is already connected, so this is quick: give it your Twilio details, then tell Twilio where to send replies.</p>
+    <ol class="wizard">${twilioStep}
+      <li><div class="wz-h">Add your Twilio details to your server</div>
+        <div class="muted small">Cloudflare → Workers &amp; Pages → your <b>business-hub</b> Worker → <b>Settings → Variables and Secrets → Add</b>. Add these three (type <b>Secret</b>), then <b>Deploy</b>:</div>
+        <div class="wz-vars"><code>TWILIO_ACCOUNT_SID</code>${copy('TWILIO_ACCOUNT_SID', 'Copy name')}<span class="muted small">your Account SID (starts with AC)</span>
+          <code>TWILIO_AUTH_TOKEN</code>${copy('TWILIO_AUTH_TOKEN', 'Copy name')}<span class="muted small">your Auth Token</span>
+          <code>TWILIO_FROM</code>${copy('TWILIO_FROM', 'Copy name')}<span class="muted small">your Twilio number, like +14165550100</span></div>
+        <div class="row"><a class="btn btn-sm" href="https://dash.cloudflare.com/?to=/:account/workers-and-pages" target="_blank" rel="noopener">Open Cloudflare ↗</a></div></li>
+      <li><div class="wz-h">Send replies to the app</div>
+        <div class="muted small">Twilio → Phone Numbers → your number → <b>Messaging configuration</b> → “A message comes in”: <b>Webhook</b>, <b>HTTP POST</b>, and paste:</div>
+        <div class="row" style="flex-wrap:nowrap"><input readonly class="mono" value="${esc(hook)}" onfocus="this.select()">${copy(hook)}</div></li>
+    </ol>`
+    : `
+    <p class="muted small" style="margin-top:0">Texting from a business number needs a texting provider (Twilio) and your own small free server (Cloudflare) that keeps your Twilio password private. The same server also handles Stripe, automatic quote approvals and more. You set it up once.</p>
+    <ol class="wizard">${twilioStep}
+      <li><div class="wz-h">Copy your app token</div>
+        <div class="row" style="flex-wrap:nowrap"><input readonly class="mono" value="${esc(s.stripeToken)}" onfocus="this.select()" aria-label="App token">${copy(s.stripeToken)}</div></li>
+      <li><div class="wz-h">Create your server in one tap</div>
+        <div class="muted small">Sign in to Cloudflare and GitHub (both free). When it asks: <b>APP_TOKEN</b> → the app token · <b>TWILIO_ACCOUNT_SID</b>, <b>TWILIO_AUTH_TOKEN</b> → from Twilio · <b>TWILIO_FROM</b> → your Twilio number like <code>+14165550100</code> · <b>STRIPE_SECRET_KEY</b> → your Stripe key, or type <code>none</code>. Tap <b>Create and deploy</b>.</div>
+        <div class="row"><a class="btn btn-primary btn-sm" href="https://deploy.workers.cloudflare.com/?url=${encodeURIComponent(SERVER_REPO)}" target="_blank" rel="noopener">${icon('share')}Deploy to Cloudflare ↗</a></div></li>
+      <li><div class="wz-h">Paste your server’s address</div>
+        <div class="muted small">It looks like <code>https://business-hub-server.yourname.workers.dev</code>.</div>
+        <input name="url" type="url" placeholder="https://business-hub-server.yourname.workers.dev" value="${esc(s.stripeUrl)}"></li>
+      <li><div class="wz-h">Send replies to the app</div>
+        <div class="muted small">After you tap Connect, the app shows the address to paste into Twilio (Phone Numbers → your number → “A message comes in”).</div></li>
+    </ol>`;
+  modal({ title: 'In-app texting', wide: true, submitLabel: hasServer ? 'Check' : 'Connect', focus: false, body: body + '<div class="js-wz-status"></div>',
+    onMount: f => $$('.js-wcopy', f).forEach(b => b.addEventListener('click', () => navigator.clipboard?.writeText(b.dataset.v).then(() => toast('Copied'), () => prompt('Copy this:', b.dataset.v)))),
+    onSubmit: (f, d) => {
+      const st = $('.js-wz-status', f);
+      if (!hasServer) {
+        const url = String(d.url || '').trim().replace(/\/+$/, '');
+        if (!/^https:\/\//i.test(url) && !/^http:\/\/localhost/.test(url)) { st.innerHTML = '<div class="alert warn">Paste your server’s address first (step 4).</div>'; return false; }
+        s.stripeUrl = url; s.stripeStatus = null; save();
+      }
+      st.innerHTML = '<div class="alert info">Checking…</div>';
+      payApi('/health').then(r => {
+        s.stripeStatus = { ...r, at: Date.now() }; save(); render();
+        if (r.features?.sms) {
+          f.closest('.modal-backdrop')?.remove();
+          const hk = serverBase() + '/twilio/inbound';
+          modal({ title: 'Texting is on ✓', noFoot: true, focus: false, body: `<p>Texts now go from <b>${esc(formatPhone(r.features.smsFrom))}</b>, right inside the app.</p>
+            <p class="muted small"><b>Last step, so replies show up here:</b> in Twilio → Phone Numbers → your number → “A message comes in”: Webhook, HTTP POST:</p>
+            <div class="row" style="flex-wrap:nowrap"><input readonly class="mono" value="${esc(hk)}" onfocus="this.select()"><button type="button" class="btn btn-sm js-c">Copy</button></div>`,
+            onMount: g => $('.js-c', g).addEventListener('click', () => navigator.clipboard?.writeText(hk).then(() => toast('Copied'))) });
+        } else st.innerHTML = `<div class="alert warn">${icon('alert')}<span>Your server is connected, but it doesn’t have working Twilio details yet. Check the three Twilio values in Cloudflare (Account SID starts with AC; the number looks like +14165550100), deploy, then tap ${hasServer ? 'Check' : 'Connect'} again.</span></div>`;
+      }).catch(e => { st.innerHTML = `<div class="alert bad">${icon('alert')}<span>${esc(e.message)}${/token/i.test(e.message) ? ' Make sure APP_TOKEN in Cloudflare is exactly the app token above.' : ''}</span></div>`; });
+      return false;
+    } });
+}
 async function testStripe() {
   const st = $('.js-stripe-status');
   if (st) st.innerHTML = '<span class="muted">Checking…</span>';
@@ -3561,7 +3659,7 @@ function payCommission(name) {
 VIEWS.customers = id => {
   if (id) return customerDetail(id);
   const q = filt('customers', 'q', '').toLowerCase(), sort = filt('customers', 'sort', 'name');
-  const stats = Object.fromEntries(db.customers.map(c => [c.id, custStats(c.id)]));
+  const stats = allCustStats();
   const list = db.customers.filter(c => !q || `${c.name} ${c.email} ${c.phone} ${c.address} ${c.tags}`.toLowerCase().includes(q))
     .sort(sort === 'revenue' ? (a, b) => stats[b.id].paid - stats[a.id].paid : sort === 'owing' ? (a, b) => stats[b.id].owing - stats[a.id].owing
       : sort === 'recent' ? (a, b) => (b.createdAt || '').localeCompare(a.createdAt || '') : (a, b) => a.name.localeCompare(b.name));
@@ -3578,6 +3676,13 @@ VIEWS.customers = id => {
       <td class="num" style="color:${s.owing > 0 ? 'var(--bad)' : 'inherit'}">${s.owing > 0 ? money(s.owing) : '—'}</td></tr>`; }).join('')}
     </tbody></table></div>${pg.more}` : empty('users', q ? 'No matches.' : 'No customers yet.', q ? '' : btn('Add your first customer', 'newCustomer', 'btn-sm'))}</div>`;
 };
+/** Paid and owing for every customer in one pass over invoices (was one pass per customer). */
+function allCustStats() {
+  const out = {}; for (const c of db.customers) out[c.id] = { paid: 0, owing: 0 };
+  for (const i of db.invoices) { if (i.void) continue; const o = out[i.customerId]; if (!o) continue; o.paid += paidAmt(i); if (isOpenInv(i)) o.owing += balance(i); }
+  for (const x of db.incomes) { const o = out[x.customerId]; if (o) o.paid += +x.amount || 0; }
+  return out;
+}
 function custStats(cid) {
   const invs = db.invoices.filter(i => i.customerId === cid && !i.void);
   return { paid: sum(invs, paidAmt) + sum(db.incomes.filter(i => i.customerId === cid), i => i.amount), owing: sum(invs.filter(isOpenInv), balance) };
@@ -3974,6 +4079,13 @@ VIEWS.services = () => head('Price Book', btn('Add item', 'newService', 'btn-pri
   </tbody></table></div>` : empty('tag', 'Your price book is empty.', btn('Add your first service', 'newService', 'btn-sm'))}</div>`;
 
 /* ---------- Messages ---------- */
+/** Message text with links turned into short, tappable chips (long links used to push bubbles off the screen). */
+function msgHTML(body) {
+  const label = u => /sign\.html#/.test(u) ? `${db.settings.businessName || 'Your'} quote / agreement` : /request\.html#/.test(u) ? 'Booking form'
+    : /checkout\.stripe\.com|pay\.stripe\.com/.test(u) ? 'Pay online' : /#\/pair\//.test(u) ? 'Connect link' : (() => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return 'Link'; } })();
+  return String(body || '').split(/(https?:\/\/[^\s]+)/g).map((part, i) => i % 2
+    ? `<a class="msg-link" href="${esc(part)}" target="_blank" rel="noopener">${icon('share')}${esc(label(part))}</a>` : esc(part)).join('');
+}
 function msgTime(iso) {
   const d = new Date(iso), t = today(), ds = localDate(iso);
   if (ds === t) return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -3991,7 +4103,10 @@ function threads() {
 }
 const textingNote = () => serverHas('sms')
   ? `<span class="badge good">Texting on</span> Texts go from your business number ${esc(formatPhone(db.settings.stripeStatus?.features?.smsFrom || ''))} and replies show up here.`
-  : `Texts open your phone’s Messages app, ready to send, and are saved here. To send and get replies right here, <a href="#/settings" data-tabset="settings:tab:messages">turn on texting</a>.`;
+  : `Right now texts open iMessage, ready to send. <button type="button" class="link-btn" data-act="textingSetup">Turn on in-app texting</button> to send and get replies right here.`;
+const textingCTA = () => serverHas('sms') ? '' : `<div class="card texting-cta"><div class="texting-cta-ic">${icon('sms')}</div><div class="grow"><b>Text customers right from the app</b>
+  <div class="muted small">Send texts and promo blasts from your business number, and see replies here, without opening iMessage. One-time setup, about 15 minutes.</div></div>
+  ${btn('Set up', 'textingSetup', 'btn-primary btn-sm', 'type="button"')}</div>`;
 VIEWS.messages = id => {
   if (id) return threadView(id);
   const tab = filt('messages', 'tab', 'chats'), q = filt('messages', 'q', '').toLowerCase();
@@ -4005,15 +4120,15 @@ VIEWS.messages = id => {
     }).join('') : empty('share', 'No blasts yet. Send a promotion to all your customers at once.', btn('Create a promo blast', 'newBlast', 'btn-sm btn-primary'))}</div>`;
   }
   const list = threads().filter(t => !q || `${t.c?.name || ''} ${t.phone} ${t.last.body}`.toLowerCase().includes(q));
-  return head('Messages', actions, textingNote()) + `<div class="card">${tabs}
+  return head('Messages', actions) + textingCTA() + `<div class="card">${tabs}
     <div class="toolbar"><input type="search" placeholder="Search messages…" value="${esc(q)}" data-filter="messages:q"></div>
-    ${list.length ? list.map(t => {
+    ${list.length ? paged(list, 'threads').rows.map(t => {
       const name = t.c?.name || formatPhone(t.phone);
       return `<a class="list-item thread-row ${t.unread ? 'unread' : ''}" href="#/messages/${t.key}" style="color:inherit">
         <span class="avatar" style="background:${t.c ? TEAM_COLORS[(t.c.name || '').length % TEAM_COLORS.length] : '#8e8e93'}">${esc((name || '?')[0].toUpperCase())}</span>
         <div class="grow"><div class="row" style="flex-wrap:nowrap;gap:6px"><span class="title" style="flex:1">${esc(name)}</span><span class="muted small">${msgTime(t.last.at)}</span></div>
-        <div class="muted small thread-preview">${t.last.dir === 'out' ? 'You: ' : ''}${esc(t.last.body)}</div></div>${t.unread ? `<span class="unread-dot" aria-label="${t.unread} unread"></span>` : ''}</a>`;
-    }).join('') : empty('sms', 'No messages yet. Texts you send to customers from the app show up here.')}</div>`;
+        <div class="muted small thread-preview">${t.last.dir === 'out' ? 'You: ' : ''}${esc(String(t.last.body).replace(/https?:\/\/\S+/g, '🔗'))}</div></div>${t.unread ? `<span class="unread-dot" aria-label="${t.unread} unread"></span>` : ''}</a>`;
+    }).join('') + paged(list, 'threads').more : empty('sms', 'No messages yet. Texts you send to customers from the app show up here.')}</div>`;
 };
 function threadView(key) {
   const c = key.startsWith('p') ? custByPhone(key.slice(1)) : cust(key);
@@ -4024,7 +4139,7 @@ function threadView(key) {
   let lastDay = '';
   const bubbles = msgs.map(m => {
     const day = localDate(m.at), sep = day !== lastDay ? `<div class="chat-day">${day === today() ? 'Today' : fmtDate(day)}</div>` : ''; lastDay = day;
-    return `${sep}<div class="bubble ${m.dir} ${m.status === 'failed' ? 'failed' : ''}"><div class="bubble-text">${esc(m.body)}</div>
+    return `${sep}<div class="bubble ${m.dir} ${m.status === 'failed' ? 'failed' : ''}"><div class="bubble-text">${msgHTML(m.body)}</div>
       <div class="bubble-meta">${new Date(m.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}${m.dir === 'out' ? ` · ${m.status === 'failed' ? `Not delivered: ${esc(m.error || '')}` : m.via === 'phone' ? 'from your phone' : m.via === 'email' ? 'email' : 'sent'}` : ''}${m.blastId ? ' · promo' : ''}</div></div>`;
   }).join('');
   const tpls = [['', 'Templates…'], ['tplOnWay', 'On my way'], ['tplAppt', 'Appointment reminder'], ['tplReview', 'Ask for a review'], ['tplQuoteFollow', 'Quote follow-up']];
@@ -4035,7 +4150,7 @@ function threadView(key) {
       <select class="js-tpl" aria-label="Insert a template">${opts(tpls, '')}</select>
       <textarea name="body" rows="1" placeholder="Text message" required class="js-sms-body"></textarea>
       <button class="composer-send" type="submit" aria-label="Send">${icon('send')}</button></form>` : ''}
-    <p class="muted small chat-note">${textingNote()}</p>`;
+    <p class="muted small chat-note">${textingNote()}</p><div class="chat-spacer"></div>`;
 }
 VIEWS.messages.mount = id => {
   if (!id) return null;
@@ -4252,7 +4367,8 @@ VIEWS.settings = () => {
   <div class="card ${show('messages')}"><h2>Texting from the app</h2>
     <p class="muted small">Without this, texts open your phone’s Messages app ready to send (that works fine). Turn it on to send texts and promo blasts from a business number right here, and see customers’ replies in Messages.</p>
     <div class="stripe-status">${serverHas('sms') ? `<span class="badge good">Texting on</span> Sending from <b>${esc(formatPhone(s.stripeStatus.features.smsFrom))}</b>` : stripeOn() ? '<span class="badge">Not set up</span> Your server is connected. Add Twilio to it (steps below).' : '<span class="badge">Not set up</span> Connect your server first (Settings → Plans & payments → Connect Stripe).'}</div>
-    <details style="margin-top:12px" ${stripeOn() && !serverHas('sms') ? 'open' : ''}><summary class="small"><b>How to turn on texting (Twilio, about 10 minutes)</b></summary><ol class="small setup-steps">
+    ${serverHas('sms') ? '' : `<div class="row" style="margin-top:12px">${btn('Turn on in-app texting', 'textingSetup', 'btn-primary btn-sm', 'type="button"', 'sms')}</div>`}
+    <details style="margin-top:12px"><summary class="small"><b>Steps, written out</b></summary><ol class="small setup-steps">
       <li>Create a <a href="https://www.twilio.com/try-twilio" target="_blank" rel="noopener">Twilio account</a> and buy a phone number with SMS in your area (about $1.15 USD a month, plus about 1¢ per text).</li>
       <li>In Twilio, copy your <b>Account SID</b> and <b>Auth Token</b> (Console home page).</li>
       <li>In Cloudflare, open your <b>business-hub-server</b> Worker → Settings → Variables and Secrets. Add <code>TWILIO_ACCOUNT_SID</code> and <code>TWILIO_AUTH_TOKEN</code> as <b>Secrets</b>, and <code>TWILIO_FROM</code> as <b>Text</b> with your Twilio number like <code>+14165550100</code>. Deploy.</li>
@@ -5074,6 +5190,7 @@ const ACTIONS = {
   followQuotes: () => quoteFollowSheet(),
   onMyWay: ds => { const j = byId('jobs', ds.id), c = cust(j.customerId); openSms(c.phone, fillTemplate('tplOnWay', { ...custVars(c) })); j.onWayAt = localStamp(); save(); },
   connectStripe: () => connectStripeWizard(),
+  textingSetup: () => textingWizard(),
   newMessage: ds => newMessageForm({ customerId: ds.cust }),
   newBlast: () => blastForm(),
   checkInbox: () => checkInbox(true),

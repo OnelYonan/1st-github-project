@@ -52,7 +52,8 @@ function sameToken(a = '', b = '') {
 const cardOut = pm => ({ id: pm.id, brand: pm.card?.brand, last4: pm.card?.last4, exp_month: pm.card?.exp_month, exp_year: pm.card?.exp_year, wallet: pm.card?.wallet?.type || '' });
 const cents = amount => { const c = Math.round(Number(amount) * 100); if (!Number.isFinite(c) || c < 50) { const e = new Error('Amount must be at least 0.50'); e.status = 400; throw e; } return c; };
 
-const smsOn = env => !!(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_FROM);
+const smsOn = env => /^AC\w{8,}/.test(env.TWILIO_ACCOUNT_SID || '') && !!env.TWILIO_AUTH_TOKEN && /^\+?\d{10,15}$/.test(String(env.TWILIO_FROM || '').replace(/[\s()-]/g, ''));
+const stripeKeyOn = env => /^(sk|rk)_/.test(env.STRIPE_SECRET_KEY || '');
 const DAY = 86400;
 
 /** Keep something for the app to collect (60 days). */
@@ -99,8 +100,8 @@ async function route(req, env, url) {
   const cur = String(body.currency || q.currency || 'cad').toLowerCase();
 
   if (p === '/health') {
-    const features = { stripe: !!env.STRIPE_SECRET_KEY, sms: smsOn(env), inbox: !!env.INBOX, smsFrom: env.TWILIO_FROM || '' };
-    if (!env.STRIPE_SECRET_KEY) return { ok: true, features };
+    const features = { stripe: stripeKeyOn(env), sms: smsOn(env), inbox: !!env.INBOX, smsFrom: smsOn(env) ? env.TWILIO_FROM : '' };
+    if (!stripeKeyOn(env)) return { ok: true, features };
     const acct = await stripe(env, 'GET', '/account');
     return { ok: true, features, mode: env.STRIPE_SECRET_KEY.startsWith('sk_live') ? 'live' : 'test', account: acct.business_profile?.name || acct.settings?.dashboard?.display_name || acct.email || acct.id,
       chargesEnabled: !!acct.charges_enabled, payoutsEnabled: !!acct.payouts_enabled, country: acct.country, currency: acct.default_currency };
@@ -110,7 +111,7 @@ async function route(req, env, url) {
     const to = String(body.to || '').replace(/[^\d+]/g, ''), text = String(body.body || '').slice(0, 1600);
     if (!to || !text) throw Object.assign(new Error('A phone number and message are required.'), { status: 400 });
     const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`, {
-      method: 'POST', body: new URLSearchParams({ To: to.startsWith('+') ? to : (to.length === 10 ? '+1' + to : '+' + to), From: env.TWILIO_FROM, Body: text }),
+      method: 'POST', body: new URLSearchParams({ To: to.startsWith('+') ? to : (to.length === 10 ? '+1' + to : '+' + to), From: String(env.TWILIO_FROM).replace(/[\s()-]/g, ''), Body: text }),
       headers: { Authorization: 'Basic ' + btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`), 'Content-Type': 'application/x-www-form-urlencoded' },
     });
     const d = await res.json();
@@ -128,7 +129,7 @@ async function route(req, env, url) {
     for (const k of (body.keys || []).slice(0, 100)) if (String(k).startsWith('in:')) await env.INBOX?.delete(k);
     return { ok: true };
   }
-  if (!env.STRIPE_SECRET_KEY) throw Object.assign(new Error('Stripe is not set up on this server (STRIPE_SECRET_KEY missing).'), { status: 501 });
+  if (!stripeKeyOn(env)) throw Object.assign(new Error('Stripe is not set up on this server (STRIPE_SECRET_KEY missing).'), { status: 501 });
   if (p === '/customers' && req.method === 'POST') {
     const c = await stripe(env, 'POST', '/customers', { name: body.name, email: body.email, phone: body.phone, metadata: { app_customer: body.appCustomerId } },
       body.appCustomerId ? `cust-${body.appCustomerId}` : undefined);

@@ -22,10 +22,10 @@ const INBOX = {
   async list({ prefix = '' } = {}) { return { keys: [...kv.keys()].filter(k => k.startsWith(prefix)).sort().map(name => ({ name })), list_complete: true }; },
 };
 const env = { STRIPE_SECRET_KEY: 'sk_test_mock', APP_TOKEN: 'test-token-123', ALLOWED_ORIGINS: 'http://localhost:8765',
-  TWILIO_ACCOUNT_SID: 'ACmock', TWILIO_AUTH_TOKEN: 'twilio-secret', TWILIO_FROM: '+14165550100', INBOX };
+  TWILIO_ACCOUNT_SID: 'ACtestonlyNotARealAccount', TWILIO_AUTH_TOKEN: 'twilio-secret', TWILIO_FROM: '+14165550100', INBOX };
 const smsLog = [];
 const relay = {}; // stand-in for ntfy.sh: topic -> messages
-const gists = {}, ghLog = []; let verN = 0; // stand-in for GitHub gists (with version history)
+const gists = {}, ghLog = [], ghStats = {}; let verN = 0; // stand-in for GitHub gists (with version history)
 const PAY_BASE = 'http://localhost:8787';
 const db = { customers: {}, pms: {}, sessions: {}, pis: {}, n: 0 };
 const log = [];
@@ -66,7 +66,7 @@ globalThis.fetch = async (url, opts = {}) => {
   const u = new URL(typeof url === 'string' ? url : url.url);
   if (u.hostname === 'api.twilio.com') {
     const b = Object.fromEntries(new URLSearchParams(opts.body || ''));
-    if (opts.headers?.Authorization !== 'Basic ' + btoa('ACmock:twilio-secret')) return new Response(JSON.stringify({ message: 'Authenticate', code: 20003 }), { status: 401 });
+    if (opts.headers?.Authorization !== 'Basic ' + btoa('ACtestonlyNotARealAccount:twilio-secret')) return new Response(JSON.stringify({ message: 'Authenticate', code: 20003 }), { status: 401 });
     if (b.To === '+14165550199') return new Response(JSON.stringify({ message: 'Attempt to send to unsubscribed recipient', code: 21610 }), { status: 400 });
     smsLog.push(b); return new Response(JSON.stringify({ sid: 'SM' + smsLog.length, status: 'queued' }), { status: 201 });
   }
@@ -80,7 +80,7 @@ globalThis.fetch = async (url, opts = {}) => {
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost:8787');
   if (url.pathname.startsWith('/gh/') || url.pathname.startsWith('/ghraw/')) {
-    const head = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept', 'Content-Type': 'application/json' };
+    const head = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept, If-None-Match', 'Content-Type': 'application/json' }; // as GitHub's API allows
     const send = (code, obj) => { res.writeHead(code, head); res.end(typeof obj === 'string' ? obj : JSON.stringify(obj)); };
     if (req.method === 'OPTIONS') { res.writeHead(204, head); res.end(); return; }
     if (url.pathname.startsWith('/ghraw/')) { // /ghraw/<owner>/<gist>/raw/[<version>/]<file>
@@ -104,8 +104,12 @@ http.createServer(async (req, res) => {
       g.history = []; snap(g); gists[g.id] = g; return send(201, view(g));
     }
     if (m && gists[m[1]]) {
-      if (req.method === 'PATCH') { ghLog.push(Object.keys(body.files)); for (const [n, f] of Object.entries(body.files)) gists[m[1]].files[n] = f.content; snap(gists[m[1]]); }
-      return send(200, view(gists[m[1]]));
+      const g = gists[m[1]];
+      if (req.method === 'PATCH') { ghLog.push(Object.keys(body.files)); for (const [n, f] of Object.entries(body.files)) g.files[n] = f.content; snap(g); }
+      const etag = `"${g.history[0].version}"`;
+      ghStats[req.method] = (ghStats[req.method] || 0) + 1;
+      if (req.method === 'GET' && req.headers['if-none-match'] === etag) { ghStats.notModified = (ghStats.notModified || 0) + 1; res.writeHead(304, { ...head, ETag: etag }); res.end(); return; }
+      res.writeHead(200, { ...head, ETag: etag, 'Access-Control-Expose-Headers': 'ETag' }); res.end(JSON.stringify(view(g))); return;
     }
     return send(404, { message: 'Not Found' });
   }
@@ -139,7 +143,7 @@ http.createServer(async (req, res) => {
       out = s || { error: 'no session' };
     } else if (url.pathname === '/__mock/log') out = log;
     else if (url.pathname === '/__mock/sms-log') out = smsLog;
-    else if (url.pathname === '/__mock/gists') out = { gists, ghLog };
+    else if (url.pathname === '/__mock/gists') out = { gists, ghLog, ghStats };
     else if (url.pathname === '/__mock/sms-in') {
       const params = { From: q.from, Body: q.body, MessageSid: 'SMin' + Date.now(), NumMedia: '0' };
       const hookUrl = 'http://localhost:8787/twilio/inbound';

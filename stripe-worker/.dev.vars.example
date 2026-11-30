@@ -1,2 +1,5 @@
-STRIPE_SECRET_KEY=sk_test_your_key # Stripe → Developers → API keys → Secret key
-APP_TOKEN=paste_the_token_from_the_app # Business Hub → Settings → Plans & payments → Connect → copy the app token
+STRIPE_SECRET_KEY=none # Stripe secret key (sk_live_… or sk_test_…) from Stripe → Developers → API keys. Type none if you don't use Stripe yet
+APP_TOKEN=paste_the_token_from_the_app # Business Hub shows it in the setup steps: copy it exactly
+TWILIO_ACCOUNT_SID=none # For texting from the app: Twilio Console → Account SID (starts with AC). Type none if you don't text yet
+TWILIO_AUTH_TOKEN=none # Twilio Console → Auth Token. Type none if you don't text yet
+TWILIO_FROM=none # Your Twilio phone number, like +14165550100. Type none if you don't text yet

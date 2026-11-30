@@ -30,8 +30,9 @@ const mock = path => fetch(PAY + path, { method: path.includes('log') ? 'GET' : 
     };
   }), [fn, write]);
   /** Change the saved data, then reload so the app picks it up. */
-  const idb = async fn => { const out = await raw(fn, true); await page.reload(); await page.waitForSelector('.page-head, .map-screen, .empty'); return out; };
-  const dbGet = expr => raw(`return ${expr}`, false);
+  // let the app's batched save land first, then write, then reload so the app picks it up
+  const idb = async fn => { await page.waitForTimeout(300); const out = await raw(fn, true); await page.reload(); await page.waitForSelector('.page-head, .map-screen, .empty'); return out; };
+  const dbGet = async expr => { await page.waitForTimeout(250); return raw(`try { return ${expr}; } catch (e) { return undefined; }`, false); };
 
   await page.goto(URL); await page.waitForSelector('.page-head');
   await page.click('button:has-text("Load sample data")'); await page.waitForTimeout(500); await idb(`d.settings.relayUrl = '${PAY}/relay';`);
@@ -208,7 +209,8 @@ const mock = path => fetch(PAY + path, { method: path.includes('log') ? 'GET' : 
   await c3.close();
   const relayed = await fetch(`${PAY}/relay/${await dbGet('d.settings.relayTopic')}/json?poll=1`).then(r => r.text());
   check(!relayed.includes('Window cleaning') && !relayed.includes(await dbGet('d.customers[2].name')), 'relay only sees scrambled text');
-  await page.waitForSelector('.js-waiting'); await page.click('.js-waiting [data-act="checkInbox"]'); await page.waitForTimeout(900);
+  // coming back from the customer's tab may already have picked it up; otherwise tap Check now
+  await page.waitForTimeout(600); if (await page.locator('.js-waiting').count()) { await page.click('.js-waiting [data-act="checkInbox"]'); } await page.waitForTimeout(1200);
   const q3 = await dbGet(`d.quotes.find(x => x.id === 'qtest3')`);
   check(q3.status === 'approved' && q3.items[1].on === true && q3.signature?.strokes?.length > 0, 'approval arrived automatically, with the extra and signature');
   check((await page.textContent('#main')).includes('Approved online'), 'quote screen updated by itself');
@@ -266,6 +268,20 @@ const mock = path => fetch(PAY + path, { method: path.includes('log') ? 'GET' : 
     check(await pp.locator('.swipe-act:has-text("Delete")').isVisible() && pp.url().endsWith('#/quotes'), 'iPhone: swiping a quote left shows Edit and Delete (and doesn’t open it)');
     await pp.locator('.swipe-act:has-text("Delete")').first().tap(); await pp.waitForTimeout(500);
     check(await pp.locator('.show-sm [data-swipe]').count() === rows0 - 1, 'iPhone: swipe Delete removes the quote');
+    // a text with a long quote link stays on the screen (shown as a short link chip)
+    await pp.evaluate(() => new Promise(r => { const q = indexedDB.open('bizhub'); q.onsuccess = () => { const st = q.result.transaction('kv', 'readwrite').objectStore('kv'), g = st.get('bizhub.v1');
+      g.onsuccess = () => { const d = JSON.parse(g.result); d.messages.push({ id: 'mlong', customerId: d.customers[0].id, phone: d.customers[0].phone, dir: 'out', via: 'phone', status: 'opened', at: new Date().toISOString(),
+        body: 'Hi! Here is your quote:\n' + location.origin + '/sign.html#z' + 'A'.repeat(900) }); st.put(JSON.stringify(d), 'bizhub.v1').onsuccess = () => r(); }; }; }));
+    await pp.reload(); await pp.waitForSelector('.page-head');
+    await pp.goto(URL + '#/messages'); await pp.waitForTimeout(300); await pp.locator('.thread-row').first().tap(); await pp.waitForTimeout(500);
+    const fits = await pp.evaluate(() => [...document.querySelectorAll('.bubble')].every(b => { const r = b.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; }) && document.documentElement.scrollWidth <= innerWidth);
+    check(fits && await pp.locator('.bubble .msg-link').count() >= 1, 'iPhone: messages with long links fit the screen (link shown as a chip)');
+    // texting not set up yet: Messages offers the in-app texting setup
+    await pp.goto(URL + '#/messages'); await pp.waitForTimeout(300);
+    check(await pp.isVisible('.texting-cta'), 'Messages offers to set up in-app texting');
+    await pp.tap('.texting-cta [data-act="textingSetup"]'); await pp.waitForSelector('.modal .wizard');
+    check(await pp.locator('.modal a:has-text("Deploy to Cloudflare")').count() === 1 && (await pp.textContent('.modal')).includes('TWILIO_FROM'), 'texting setup walks through Twilio and the one-tap server');
+    await pp.evaluate(() => document.querySelectorAll('#modalRoot > *').forEach(m => m.remove()));
     check(await pp.isVisible('#menuBtn'), 'iPhone: ☰ button top left');
     await pp.tap('#menuBtn'); await pp.waitForTimeout(450);
     const sb = await pp.evaluate(() => { const r = document.querySelector('#sidebar').getBoundingClientRect(); return [r.left, r.width, getComputedStyle(document.querySelector('#sidebar')).visibility]; });

@@ -1626,3 +1626,20 @@ input[type=file]::file-selector-button {
 .safety-ic { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; flex-shrink: 0; color: #fff; }
 .safety-ic.ok { background: var(--green); }
 .safety-ic.no { background: var(--orange); }
+
+/* ============ v15: messages fit the screen; texting setup ============ */
+.bubble { min-width: 0; }
+.bubble-text { overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
+.chat { overflow: hidden; }
+.msg-link { display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; margin: 4px 0; border-radius: 999px; font-weight: 600; font-size: .88rem; text-decoration: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+.msg-link svg { width: 14px; height: 14px; flex-shrink: 0; }
+.bubble.out .msg-link { background: rgba(255,255,255,.22); color: #fff; }
+.bubble.in .msg-link { background: var(--surface); color: var(--primary); }
+.thread-row .grow { min-width: 0; }
+.chat-spacer { height: 8px; }
+@media (max-width: 760px) { .chat-note { margin-bottom: 0; } }
+.texting-cta { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+.texting-cta-ic { width: 40px; height: 40px; border-radius: 10px; background: var(--green); color: #fff; display: grid; place-items: center; flex-shrink: 0; }
+.texting-cta-ic svg { width: 22px; height: 22px; }
+.wz-vars { display: grid; grid-template-columns: auto auto 1fr; gap: 8px 10px; align-items: center; }
+@media (max-width: 760px) { .wz-vars { grid-template-columns: 1fr auto; } .wz-vars .muted { grid-column: 1 / -1; margin-top: -4px; } .texting-cta { flex-wrap: wrap; } }

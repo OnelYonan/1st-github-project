@@ -148,7 +148,7 @@ const check = (cond, msg) => { if (!cond) failures.push(msg); console.log(`${con
   await page.check('.modal [name=rDay][value="1"]', { force: true }); await page.check('.modal [name=rDay][value="4"]', { force: true });
   await page.fill('.modal input[name=rCount]', '6');
   check((await page.textContent('.modal .js-repeat-preview')).includes('6 visits'), 'custom repeat preview shows 6 visits');
-  await modalSubmit(); await page.waitForSelector('text=Job costing');
+  await modalSubmit(); await page.waitForSelector('text=Job costing'); await page.waitForTimeout(300); // saves are batched
   const days = await page.evaluate(() => new Promise(r => { const q = indexedDB.open('bizhub'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('bizhub.v1'); g.onsuccess = () => r(JSON.parse(g.result).jobs.filter(j => j.title === 'Pool cleaning').map(j => new Date(j.date + 'T12:00').getDay())); }; }));
   check(days.length === 6 && days.every(d => d === 1 || d === 4), `custom repeat created Mon/Thu visits (${days.join(',')})`);
   await go('#/plans');

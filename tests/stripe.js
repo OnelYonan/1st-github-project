@@ -19,7 +19,7 @@ const mock = (path) => fetch(PAY + path, { method: path.includes('log') ? 'GET' 
   page.on('dialog', d => (d.type() === 'prompt' ? d.accept(d.defaultValue()) : d.accept()));
   const go = async hash => { await page.goto(URL + hash); await page.waitForSelector('.page-head'); };
   const shot = async name => shots && page.screenshot({ path: `${shots}/${name}.png`, fullPage: true });
-  const dbGet = fn => page.evaluate(src => new Promise(r => { const q = indexedDB.open('bizhub'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('bizhub.v1'); g.onsuccess = () => r(new Function('d', 'return ' + src)(JSON.parse(g.result))); }; }), fn);
+  const dbGet = async fn => { await page.waitForTimeout(250); return page.evaluate(src => new Promise(r => { const q = indexedDB.open('bizhub'); q.onsuccess = () => { const g = q.result.transaction('kv').objectStore('kv').get('bizhub.v1'); g.onsuccess = () => { try { r(new Function('d', 'return ' + src)(JSON.parse(g.result))); } catch { r(undefined); } }; }; }), fn); };
   const submit = () => page.click('.modal button[type=submit]');
 
   await page.goto(URL); await page.waitForSelector('.page-head');
