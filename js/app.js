@@ -1649,6 +1649,11 @@ VIEWS.dashboard = () => {
   const open = db.invoices.filter(isOpenInv);
   const overdue = open.filter(i => invStatus(i) === 'overdue');
   const ar = sum(open, balance);
+  // month-end projection: collected so far + what this month's jobs will still bring in
+  const monthJobs = db.jobs.filter(j => j.date && inRange(j.date, m0, m1) && j.status !== 'cancelled' && !j.noInvoice);
+  const stillDue = j => { const iv = j.invoiceId && byId('invoices', j.invoiceId); return iv ? (isOpenInv(iv) ? balance(iv) : 0) : jobValue(j); };
+  const toCome = round2(sum(monthJobs, stillDue)), toComeN = monthJobs.filter(j => stillDue(j) > 0).length;
+  const projected = round2(inc + toCome);
   const upcoming = db.jobs.filter(j => ['scheduled', 'in_progress'].includes(j.status) && inRange(j.date, t, addDays(t, 7)))
     .sort((a, b) => (a.date + (a.start || '')).localeCompare(b.date + (b.start || '')));
   const todayCount = upcoming.filter(j => j.date === t).length;
@@ -1739,12 +1744,18 @@ VIEWS.dashboard = () => {
   return head(`${greet}${s.ownerName ? ', ' + esc(firstName(s.ownerName)) : ''}`,
     `<div class="row hide-sm">${btn('Job', 'newJob', '', '', 'plus')}${btn('Quote', 'newQuote', '', '', 'plus')}${btn('Invoice', 'newInvoice', 'btn-primary', '', 'plus')}</div>`,
     `${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}${todayCount ? ` · ${plural(todayCount, 'job')} today` : ''}`) + welcome + `
-  ${hasData ? `<a class="hero-card" href="#/reports">
-    <div class="hero-top"><span>This month</span>${delta === null || !inc ? '' : `<span class="hero-chip">${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta)}% vs last month</span>`}</div>
-    <div class="hero-amt">${money(inc)}</div><div class="hero-cap">collected${goal ? ` · ${goalPct}% of your ${money(goal)} goal` : ''}</div>
-    ${goal ? `<div class="hero-bar"><i style="width:${goalPct}%"></i></div>` : ''}
-    <div class="hero-row"><div><b>${money(ar)}</b><span>Owed to you</span></div><div><b>${money(inc - exp)}</b><span>Profit</span></div><div><b>${todayCount}</b><span>Jobs today</span></div></div>
-  </a>` : ''}
+  ${hasData ? (() => {
+    const endLbl = new Date(m1 + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const pDelta = incLast ? Math.round((projected - incLast) / incLast * 100) : null;
+    const pGoal = goal ? Math.min(999, Math.round(projected / goal * 100)) : 0;
+    const barPct = goal ? Math.min(100, projected ? inc / goal * 100 : 0) : (projected ? inc / projected * 100 : 0);
+    return `<a class="hero-card" href="#/reports">
+    <div class="hero-top"><span>This month</span>${pDelta === null ? '' : `<span class="hero-chip">${pDelta >= 0 ? '▲' : '▼'} ${Math.abs(pDelta)}% vs last month</span>`}</div>
+    <div class="hero-amt">${money(projected)}</div>
+    <div class="hero-cap">expected by ${endLbl}${goal ? ` · on track for ${pGoal}% of your ${money(goal)} goal` : ''}</div>
+    <div class="hero-bar" title="Collected so far"><i style="width:${Math.max(0, Math.min(100, barPct)).toFixed(1)}%"></i>${goal && projected > inc ? `<i class="hero-bar-next" style="width:${Math.min(100 - Math.min(100, barPct), toCome / goal * 100).toFixed(1)}%"></i>` : !goal && toCome ? `<i class="hero-bar-next" style="width:${(100 - barPct).toFixed(1)}%"></i>` : ''}</div>
+    <div class="hero-row"><div><b>${money(inc)}</b><span>Collected</span></div><div><b>${money(toCome)}</b><span>${toComeN ? `${toComeN} job${toComeN === 1 ? '' : 's'} to come` : 'Still to come'}</span></div><div><b>${money(ar)}</b><span>Owed to you</span></div></div>
+  </a>`; })() : ''}
   <div class="quick-actions show-sm">${btn('Job', 'newJob', '', '', 'calendar')}${btn('Quote', 'newQuote', '', '', 'quote')}${btn('Invoice', 'newInvoice', '', '', 'invoice')}${btn('Expense', 'newExpense', '', '', 'expense')}</div>
   <div class="dash-grid">
     <div class="stack">

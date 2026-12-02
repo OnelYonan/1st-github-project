@@ -31,6 +31,11 @@ const check = (cond, msg) => { if (!cond) failures.push(msg); console.log(`${con
   await page.click('button:has-text("Load sample data")');
   await page.waitForTimeout(300);
   check(await page.isVisible('[data-dsec="money"]'), 'dashboard renders after sample data');
+  const heroCap = await page.locator('.hero-card .hero-cap').textContent().catch(() => '');
+  const heroNums = await page.locator('.hero-row b').allTextContents().catch(() => []), num = t => +String(t).replace(/[^0-9.-]/g, '');
+  const heroAmt = num(await page.locator('.hero-amt').textContent().catch(() => ''));
+  check(/expected by/.test(heroCap) && heroNums.length === 3 && Math.abs(heroAmt - num(heroNums[0]) - num(heroNums[1])) < 0.02,
+    `month card shows the month-end total = collected + still to come (${heroAmt} = ${heroNums.slice(0, 2).join(' + ')})`);
   await shot('dashboard');
 
   // Data survives a reload (IndexedDB)
