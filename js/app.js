@@ -394,6 +394,15 @@ const BADGE = {
   approved: 'good', declined: 'bad', converted: 'good', expired: 'warn',
   scheduled: 'info', in_progress: 'warn', completed: 'good', cancelled: '',
 };
+/* Round initials avatar with a colour picked from the name, so the same customer always looks the same. */
+const AV_GRAD = [['#5AC8FA', '#007AFF'], ['#FF9F0A', '#FF6B00'], ['#34C759', '#0FA968'], ['#BF5AF2', '#7D3CF2'], ['#FF6482', '#FF2D55'], ['#64D2FF', '#30B0C7'], ['#FFD60A', '#FF9F0A'], ['#7D7AFF', '#5856D6']];
+function av(name, cls = '') {
+  const n = String(name || '?').trim(), parts = n.split(/\s+/).filter(Boolean);
+  const ini = ((parts[0] || '?')[0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
+  let h = 0; for (const ch of n) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const [a, b] = AV_GRAD[h % AV_GRAD.length];
+  return `<span class="avatar av ${cls}" style="background:linear-gradient(135deg,${a},${b})" aria-hidden="true">${esc(ini)}</span>`;
+}
 const badge = s => `<span class="badge ${BADGE[s] || ''}">${esc(String(s).replace('_', ' '))}</span>`;
 function quoteStatus(q) {
   if (['approved', 'declined', 'converted'].includes(q.status)) return q.status;
@@ -1720,6 +1729,12 @@ VIEWS.dashboard = () => {
   return head(`${greet}${s.ownerName ? ', ' + esc(firstName(s.ownerName)) : ''}`,
     `<div class="row hide-sm">${btn('Job', 'newJob', '', '', 'plus')}${btn('Quote', 'newQuote', '', '', 'plus')}${btn('Invoice', 'newInvoice', 'btn-primary', '', 'plus')}</div>`,
     `${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}${todayCount ? ` · ${plural(todayCount, 'job')} today` : ''}`) + welcome + `
+  ${hasData ? `<a class="hero-card" href="#/reports">
+    <div class="hero-top"><span>This month</span>${delta === null || !inc ? '' : `<span class="hero-chip">${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta)}% vs last month</span>`}</div>
+    <div class="hero-amt">${money(inc)}</div><div class="hero-cap">collected${goal ? ` · ${goalPct}% of your ${money(goal)} goal` : ''}</div>
+    ${goal ? `<div class="hero-bar"><i style="width:${goalPct}%"></i></div>` : ''}
+    <div class="hero-row"><div><b>${money(ar)}</b><span>Owed to you</span></div><div><b>${money(inc - exp)}</b><span>Profit</span></div><div><b>${todayCount}</b><span>Jobs today</span></div></div>
+  </a>` : ''}
   <div class="quick-actions show-sm">${btn('Job', 'newJob', '', '', 'calendar')}${btn('Quote', 'newQuote', '', '', 'quote')}${btn('Invoice', 'newInvoice', '', '', 'invoice')}${btn('Expense', 'newExpense', '', '', 'expense')}</div>
   <div class="dash-grid">
     <div class="stack">
@@ -4238,7 +4253,7 @@ VIEWS.customers = id => {
     <div class="toolbar"><input type="search" placeholder="Search name, phone, email, address…" value="${esc(q)}" data-filter="customers:q">
       <select data-filter="customers:sort" style="width:auto" aria-label="Sort">${opts([['name', 'Sort: Name'], ['recent', 'Sort: Newest'], ['revenue', 'Sort: Top revenue'], ['owing', 'Sort: Owing']], sort)}</select></div>
     ${tagList.length ? `<div class="tag-chips">${[['', 'All'], ...tagList.map(([t, n]) => [t, `${t} (${n})`])].map(([t, l]) => `<button type="button" class="chip-btn ${tag === t ? 'active' : ''}" data-tab="customers:tag:${esc(t)}">${esc(l)}</button>`).join('')}</div>` : ''}
-    ${list.length ? `<div class="show-sm">${pg.rows.map(c => { const s = stats[c.id]; return `<a class="list-item" style="color:inherit" href="#/customers/${c.id}"><div class="grow">
+    ${list.length ? `<div class="show-sm">${pg.rows.map(c => { const s = stats[c.id]; return `<a class="list-item" style="color:inherit" href="#/customers/${c.id}">${av(c.name)}<div class="grow">
       <div class="title">${esc(c.name)}</div><div class="muted small">${esc(c.phone || c.email || c.address || '')}</div></div>
       <div class="right">${s.owing > 0 ? `<div class="num" style="color:var(--bad)">${money(s.owing)}</div><div class="muted small">owing</div>` : `<div class="num muted">${money(s.paid)}</div>`}</div></a>`; }).join('')}</div>
     <div class="table-wrap hide-sm"><table><thead><tr><th>Name</th><th class="hide-sm">Phone</th><th class="hide-sm">Email</th><th class="num">Lifetime</th><th class="num">Owing</th></tr></thead><tbody>
@@ -4289,7 +4304,7 @@ function customerDetail(id) {
       ${c.tags || c.source ? `<div>${[c.source, ...(c.tags || '').split(',')].map(x => (x || '').trim()).filter(Boolean).map(x => `<span class="badge">${esc(x)}</span>`).join(' ')}</div>` : ''}
       ${c.notes ? `<div class="muted small" style="white-space:pre-wrap">${esc(c.notes)}</div>` : ''}
       ${!c.phone && !c.email && !c.address ? '<p class="muted small">No contact details yet.</p>' : ''}</div>
-      <div class="row" style="margin-top:12px">${contactBtns(c)}</div>
+      <div class="row contact-row" style="margin-top:12px">${contactBtns(c)}</div>
       <h3 class="group-label" id="cards" style="margin-top:16px">Cards on file</h3>${cardsHTML(c)}</div>
     <div class="card stat"><div class="label">Lifetime revenue</div><div class="value">${money(s.paid)}</div>
       <div class="sub">${jobs.filter(j => j.status === 'completed').length} completed jobs${nextJob ? ` · next visit ${fmtDateShort(nextJob.date)}` : ''}</div></div>
@@ -4354,7 +4369,7 @@ VIEWS.quotes = id => {
 function docTable(all, route, statusFn, extraFn) {
   const isInv = route === 'invoices', pg = paged(all, route), list = pg.rows;
   const type = isInv ? 'invoice' : 'quote';
-  return `<div class="show-sm">${list.map(x => `<a class="list-item" style="color:inherit" href="#/${route}/${x.id}" ${swipeAttr(x.id, [['editDoc', 'Edit', '#8e8e93', { type }], ['deleteDoc', 'Delete', '#ff3b30', { type }]])}><div class="grow">
+  return `<div class="show-sm">${list.map(x => `<a class="list-item" style="color:inherit" href="#/${route}/${x.id}" ${swipeAttr(x.id, [['editDoc', 'Edit', '#8e8e93', { type }], ['deleteDoc', 'Delete', '#ff3b30', { type }]])}>${av(custName(x.customerId))}<div class="grow">
       <div class="title">${esc(custName(x.customerId))}</div><div class="muted small">${esc(x.number)} · ${extraFn(x) || fmtDate(x.date)}</div></div>
       <div class="right"><div class="num">${money(isInv && balance(x) > 0 ? balance(x) : totals(x).total)}</div>${badge(statusFn(x))}</div></a>`).join('')}</div>
     <div class="table-wrap hide-sm"><table><thead><tr><th>Number</th><th>Customer</th><th class="hide-sm">Date</th><th>Status</th><th class="num">Total</th>${route === 'invoices' ? '<th class="num">Balance</th>' : ''}</tr></thead><tbody>
