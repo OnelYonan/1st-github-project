@@ -3170,7 +3170,7 @@ VIEWS.canvass = () => {
   return `<div class="map-screen">
     <div id="canvassMap" class="map-full"><div class="map-loading">Loading map…</div></div>
     <div class="map-top">
-      <div class="map-row"><div class="map-seg glass">${[['map', 'Map'], ['stats', 'Stats'], ['terr', 'Areas']].map(([k, l]) => `<button type="button" data-tab="canvass:tab:${k}" class="${k === 'map' ? 'active' : ''}">${l}</button>`).join('')}</div>
+      <div class="map-row"><div class="map-seg glass">${[['map', 'Map'], ['stats', 'Stats'], ['list', 'List'], ['terr', 'Areas']].map(([k, l]) => `<button type="button" data-tab="canvass:tab:${k}" class="${k === 'map' ? 'active' : ''}">${l}</button>`).join('')}</div>
         <select class="glass map-show js-map-show" aria-label="Which pins">${opts([['all', 'All pins'], ...KNOCK_ORDER.map(k => [k, KNOCK[k].short])], show)}
           ${knockReps().length ? `<optgroup label="By rep">${opts(knockReps().map(r => ['rep:' + r, r]), show)}</optgroup>` : ''}
           ${db.territories.length ? `<optgroup label="Territory">${opts(db.territories.map(t => ['terr:' + t.id, t.name]), show)}</optgroup>` : ''}</select></div>

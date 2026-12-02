@@ -1737,3 +1737,4 @@ input[type=file]::file-selector-button {
 .attn-rest > summary { list-style: none; cursor: pointer; color: var(--primary); font-weight: 600; font-size: .9rem; padding: 10px 4px 2px; }
 .attn-rest > summary::-webkit-details-marker { display: none; }
 .attn-rest[open] > summary { display: none; }
+@media (max-width: 430px) { .map-row .map-seg button { padding: 7px 10px; } }
