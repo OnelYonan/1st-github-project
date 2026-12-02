@@ -53,6 +53,19 @@ const cardOut = pm => ({ id: pm.id, brand: pm.card?.brand, last4: pm.card?.last4
 const cents = amount => { const c = Math.round(Number(amount) * 100); if (!Number.isFinite(c) || c < 50) { const e = new Error('Amount must be at least 0.50'); e.status = 400; throw e; } return c; };
 
 const smsOn = env => /^AC\w{8,}/.test(env.TWILIO_ACCOUNT_SID || '') && !!env.TWILIO_AUTH_TOKEN && /^\+?\d{10,15}$/.test(String(env.TWILIO_FROM || '').replace(/[\s()-]/g, ''));
+const e164 = n => { const d = String(n || '').replace(/[^\d+]/g, ''); return d.startsWith('+') ? d : d.length === 10 ? '+1' + d : d ? '+' + d : ''; };
+const twilioFrom = env => String(env.TWILIO_FROM).replace(/[\s()-]/g, '');
+async function twilio(env, path, params) {
+  const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/${path}`, {
+    method: 'POST', body: new URLSearchParams(params),
+    headers: { Authorization: 'Basic ' + btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`), 'Content-Type': 'application/x-www-form-urlencoded' },
+  });
+  const d = await res.json().catch(() => ({}));
+  return res.ok ? { id: d.sid, status: d.status } : { error: d.message || 'Twilio error', code: d.code || '' };
+}
+const sendSms = (env, to, text) => twilio(env, 'Messages.json', { To: e164(to), From: twilioFrom(env), Body: String(text).slice(0, 1600) });
+const xml = s => String(s).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
+const kvJSON = async (env, k, def = null) => { try { const v = await env.INBOX?.get(k); return v ? JSON.parse(v) : def; } catch { return def; } };
 const stripeKeyOn = env => /^(sk|rk)_/.test(env.STRIPE_SECRET_KEY || '');
 const DAY = 86400;
 
@@ -84,6 +97,43 @@ async function publicRoute(req, env, url) {
     await toInbox(env, 'response', { data: b }); // the app checks it against the real quote before using it
     return { ok: true };
   }
+  if (p.startsWith('/crew/me') || p === '/crew/event') { // the crew app, with that employee's own link
+    const tok = req.headers.get('X-Crew-Token') || '';
+    const crew = /^[\w-]{20,}$/.test(tok) ? await kvJSON(env, 'crew:' + tok) : null;
+    if (!crew) return new Response(JSON.stringify({ error: 'This crew link was turned off. Ask the office for a new one.' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+    if (p === '/crew/me') return crew;
+    const b = await req.json().catch(() => ({}));
+    if (!['clockIn', 'clockOut', 'jobStatus', 'note', 'loc'].includes(b.type)) throw Object.assign(new Error('Bad request'), { status: 400 });
+    const ev = { type: b.type, memberId: crew.memberId, jobId: String(b.jobId || '').slice(0, 40), status: String(b.status || '').slice(0, 20), note: String(b.note || '').slice(0, 1000),
+      lat: +b.lat || null, lng: +b.lng || null, acc: +b.acc || null, at: new Date().toISOString() };
+    if (ev.lat && ev.lng) { // where they are now, plus today's trail (kept 30 days)
+      const k = `trail:${crew.memberId}:${ev.at.slice(0, 10)}`, trail = await kvJSON(env, k, []);
+      trail.push({ lat: ev.lat, lng: ev.lng, at: ev.at, type: ev.type }); await env.INBOX.put(k, JSON.stringify(trail.slice(-600)), { expirationTtl: 30 * DAY });
+    }
+    if (b.type !== 'loc') await toInbox(env, 'crew', ev);
+    return { ok: true };
+  }
+  if (p === '/twilio/voice' && req.method === 'POST') { // someone calls your business number: it rings your cell
+    const params = Object.fromEntries(new URLSearchParams(await req.text()));
+    if (!smsOn(env) || !(await twilioSigned(req, env, params))) return new Response('Forbidden', { status: 403 });
+    const cfg = await kvJSON(env, 'cfg', {});
+    await toInbox(env, 'call', { dir: 'in', from: params.From || '', sid: params.CallSid || '' });
+    const twiml = cfg.forwardTo ? `<Response><Dial timeout="25" callerId="${xml(params.From || twilioFrom(env))}">${xml(e164(cfg.forwardTo))}</Dial><Say>Sorry, we missed your call. Please leave a message after the beep.</Say><Record maxLength="120"/></Response>`
+      : `<Response><Say>Thanks for calling ${xml(cfg.business || 'us')}. Please leave a message after the beep, or send us a text.</Say><Record maxLength="120"/></Response>`;
+    return new Response('<?xml version="1.0" encoding="UTF-8"?>' + twiml, { headers: { 'Content-Type': 'text/xml' } });
+  }
+  if (p === '/public/lead' && req.method === 'POST') { // Zapier / Facebook Lead Ads / your website: new leads come in here
+    const cfg = await kvJSON(env, 'cfg', {});
+    if (!cfg.hookKey || !sameToken(url.searchParams.get('key') || '', cfg.hookKey)) return new Response(JSON.stringify({ error: 'Wrong key' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+    const text = await req.text(); if (text.length > 20000) throw Object.assign(new Error('Too large'), { status: 413 });
+    let b; try { b = JSON.parse(text); } catch { b = Object.fromEntries(new URLSearchParams(text)); }
+    const pick = (...ks) => { for (const k of ks) { const v = b[k] ?? b[k.toLowerCase()]; if (v) return String(v).slice(0, 300); } return ''; };
+    const lead = { name: pick('name', 'full_name', 'fullName') || [pick('first_name'), pick('last_name')].filter(Boolean).join(' '), phone: pick('phone', 'phone_number'), email: pick('email'),
+      address: pick('address', 'street_address'), service: pick('service', 'interest'), notes: pick('notes', 'message', 'comments'), source: pick('source') || 'Facebook / Instagram' };
+    if (!lead.name && !lead.phone && !lead.email) throw Object.assign(new Error('A name, phone or email is required'), { status: 400 });
+    await toInbox(env, 'lead', { lead });
+    return { ok: true };
+  }
   if (p === '/twilio/inbound' && req.method === 'POST') {
     const params = Object.fromEntries(new URLSearchParams(await req.text()));
     if (!smsOn(env) || !(await twilioSigned(req, env, params))) return new Response('Forbidden', { status: 403 });
@@ -100,7 +150,8 @@ async function route(req, env, url) {
   const cur = String(body.currency || q.currency || 'cad').toLowerCase();
 
   if (p === '/health') {
-    const features = { stripe: stripeKeyOn(env), sms: smsOn(env), inbox: !!env.INBOX, smsFrom: smsOn(env) ? env.TWILIO_FROM : '' };
+    const cfg = await kvJSON(env, 'cfg', {});
+    const features = { stripe: stripeKeyOn(env), sms: smsOn(env), inbox: !!env.INBOX, smsFrom: smsOn(env) ? env.TWILIO_FROM : '', calls: smsOn(env), auto: !!env.INBOX && smsOn(env), crew: !!env.INBOX, hooks: !!env.INBOX, forwardTo: cfg.forwardTo || '' };
     if (!stripeKeyOn(env)) return { ok: true, features };
     const acct = await stripe(env, 'GET', '/account');
     return { ok: true, features, mode: env.STRIPE_SECRET_KEY.startsWith('sk_live') ? 'live' : 'test', account: acct.business_profile?.name || acct.settings?.dashboard?.display_name || acct.email || acct.id,
@@ -110,13 +161,48 @@ async function route(req, env, url) {
     if (!smsOn(env)) throw Object.assign(new Error('Texting is not set up on the server (Twilio settings missing).'), { status: 501 });
     const to = String(body.to || '').replace(/[^\d+]/g, ''), text = String(body.body || '').slice(0, 1600);
     if (!to || !text) throw Object.assign(new Error('A phone number and message are required.'), { status: 400 });
-    const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`, {
-      method: 'POST', body: new URLSearchParams({ To: to.startsWith('+') ? to : (to.length === 10 ? '+1' + to : '+' + to), From: String(env.TWILIO_FROM).replace(/[\s()-]/g, ''), Body: text }),
-      headers: { Authorization: 'Basic ' + btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`), 'Content-Type': 'application/x-www-form-urlencoded' },
-    });
-    const d = await res.json();
-    if (!res.ok) return { error: d.message || 'Twilio error', code: d.code || '' }; // e.g. 21610: they replied STOP
-    return { id: d.sid, status: d.status };
+    return sendSms(env, to, text); // an error with code 21610 means they replied STOP
+  }
+  /* settings kept on the server (your cell for calls, the key for incoming lead webhooks) */
+  if (p === '/config' && req.method === 'POST') {
+    if (!env.INBOX) throw Object.assign(new Error('Storage is not set up on this server.'), { status: 501 });
+    const cfg = { ...(await kvJSON(env, 'cfg', {})), ...Object.fromEntries(['forwardTo', 'hookKey', 'business'].filter(k => k in body).map(k => [k, String(body[k] || '').slice(0, 200)])) };
+    await env.INBOX.put('cfg', JSON.stringify(cfg));
+    return { ok: true };
+  }
+  /* automations: the app hands over the texts to send in the next days; a timer sends each when due */
+  if (p === '/auto' && req.method === 'POST') {
+    if (!env.INBOX) throw Object.assign(new Error('Storage is not set up on this server.'), { status: 501 });
+    const now = Date.now(), items = (body.items || []).filter(x => x && x.id && x.to && x.body && Date.parse(x.at) > now - 3600e3 && Date.parse(x.at) < now + 9 * DAY * 1000).slice(0, 2000)
+      .map(x => ({ id: String(x.id).slice(0, 80), to: e164(x.to), body: String(x.body).slice(0, 1600), at: new Date(x.at).toISOString(), kind: String(x.kind || '').slice(0, 30), ref: String(x.ref || '').slice(0, 80) }));
+    await env.INBOX.put('auto:queue', JSON.stringify(items));
+    return { ok: true, queued: items.length };
+  }
+  if (p === '/auto' && req.method === 'GET') return { queue: await kvJSON(env, 'auto:queue', []) };
+  if (p === '/auto/run' && req.method === 'POST') return { sent: await runAutomations(env, body.now ? Date.parse(body.now) : Date.now()) }; // also runs by itself every 10 minutes
+  /* business calling: Twilio rings your cell first, then connects you to the customer from your business number */
+  if (p === '/call' && req.method === 'POST') {
+    if (!smsOn(env)) throw Object.assign(new Error('Calling needs your Twilio number set up on the server.'), { status: 501 });
+    const me = e164(body.me || (await kvJSON(env, 'cfg', {})).forwardTo), to = e164(body.to);
+    if (!me || !to) throw Object.assign(new Error('Add your cell number in Settings → Messages → Calling.'), { status: 400 });
+    const r = await twilio(env, 'Calls.json', { To: me, From: twilioFrom(env), Twiml: `<Response><Say>Connecting your call.</Say><Dial callerId="${xml(twilioFrom(env))}" timeout="30">${xml(to)}</Dial></Response>` });
+    if (!r.error) await toInbox(env, 'call', { dir: 'out', to, sid: r.id });
+    return r;
+  }
+  /* crew: what each employee may see (only their own jobs), and their live locations */
+  if (p === '/crew/publish' && req.method === 'POST') {
+    if (!env.INBOX) throw Object.assign(new Error('Storage is not set up on this server.'), { status: 501 });
+    for (const m of (body.crew || []).slice(0, 50)) {
+      if (!/^[\w-]{20,}$/.test(m.token || '')) continue;
+      await env.INBOX.put('crew:' + m.token, JSON.stringify({ memberId: m.memberId, name: m.name, business: body.business || '', phone: body.phone || '', jobs: (m.jobs || []).slice(0, 300), at: new Date().toISOString() }));
+    }
+    for (const t of (body.revoke || []).slice(0, 50)) await env.INBOX.delete('crew:' + t);
+    return { ok: true };
+  }
+  if (p === '/crew/locations' && req.method === 'GET') {
+    const out = [];
+    for (const id of String(q.members || '').split(',').filter(Boolean).slice(0, 50)) { const v = await kvJSON(env, `trail:${id}:${q.date || new Date().toISOString().slice(0, 10)}`, []); if (v.length) out.push({ memberId: id, last: v.at(-1), trail: q.trail ? v : undefined }); }
+    return { locations: out };
   }
   if (p === '/inbox' && req.method === 'GET') {
     if (!env.INBOX) return { items: [], inbox: false };
@@ -187,21 +273,43 @@ async function route(req, env, url) {
   throw Object.assign(new Error('Not found'), { status: 404 });
 }
 
+/** Send the automated texts that are due (reminders, review requests, follow-ups). */
+async function runAutomations(env, now = Date.now()) {
+  if (!env.INBOX || !smsOn(env)) return 0;
+  const queue = await kvJSON(env, 'auto:queue', []), keep = []; let sent = 0;
+  for (const x of queue) {
+    if (Date.parse(x.at) > now) { keep.push(x); continue; }
+    if (Date.parse(x.at) < now - 6 * 3600e3) continue; // too late now (e.g. the server was down): skip rather than text at a strange time
+    if (await env.INBOX.get('auto:sent:' + x.id)) continue;
+    const r = await sendSms(env, x.to, x.body);
+    await env.INBOX.put('auto:sent:' + x.id, '1', { expirationTtl: 40 * DAY });
+    await toInbox(env, 'autosent', { id: x.id, to: x.to, body: x.body, autoKind: x.kind, ref: x.ref, ok: !r.error, error: r.error || '', code: r.code || '' }); // not "kind": that names the inbox item
+    sent++;
+  }
+  if (keep.length !== queue.length) await env.INBOX.put('auto:queue', JSON.stringify(keep));
+  return sent;
+}
+
 export default {
+  async scheduled(event, env, ctx) { ctx.waitUntil(runAutomations(env)); },
   async fetch(req, env) {
     const url = new URL(req.url);
     const origin = req.headers.get('Origin') || '';
     const allowed = String(env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
     const cors = {
       'Access-Control-Allow-Origin': allowed.includes(origin) ? origin : allowed[0] || 'null',
-      'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Crew-Token', 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Max-Age': '86400', Vary: 'Origin',
     };
     const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { ...cors, 'Content-Type': 'application/json' } });
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
-    if (origin && !allowed.includes(origin)) return json({ error: 'This website is not allowed to use this server.' }, 403);
-    if (url.pathname.startsWith('/public/') || url.pathname.startsWith('/twilio/')) {
-      try { const r = await publicRoute(req, env, url); if (r instanceof Response) return r; if (r) return json(r); }
+    if (origin && !allowed.includes(origin) && url.pathname !== '/public/lead') return json({ error: 'This website is not allowed to use this server.' }, 403);
+    if (url.pathname.startsWith('/public/') || url.pathname.startsWith('/twilio/') || url.pathname.startsWith('/crew/me') || url.pathname === '/crew/event') {
+      try {
+        const r = await publicRoute(req, env, url);
+        if (r instanceof Response) { const h = new Headers(r.headers); for (const [k, v] of Object.entries(cors)) h.set(k, v); return new Response(r.body, { status: r.status, headers: h }); }
+        if (r) return json(r);
+      }
       catch (e) { return json({ error: e.message || 'Something went wrong' }, e.status || 500); }
       return json({ error: 'Not found' }, 404);
     }

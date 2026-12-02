@@ -112,9 +112,10 @@ const DEFAULT_SETTINGS = {
   tplAppt: 'Hi {first}, this is {business} confirming your appointment on {date}{time}. See you then!',
   tplOnWay: 'Hi {first}, this is {business}. We are on our way and should arrive in about 20 minutes.',
   tplReview: 'Hi {first}, thanks again for choosing {business}! If you were happy with the work, a quick review would mean a lot to us: {review}',
+  tplFeedback: 'Hi {first}, thanks for choosing {business}! How did we do? Tap to rate us (takes 10 seconds):\n{link}',
 };
 const TEMPLATES = [['tplAppt', 'Appointment confirmation'], ['tplOnWay', 'On my way'], ['tplQuote', 'Sending a quote'], ['tplQuoteFollow', 'Quote follow-up'],
-  ['tplInvoice', 'Sending an invoice'], ['tplReminder', 'Payment reminder'], ['tplReview', 'Review request']];
+  ['tplInvoice', 'Sending an invoice'], ['tplReminder', 'Payment reminder'], ['tplReview', 'Review request'], ['tplFeedback', 'How did we do? (rating link)']];
 const LEAD_SOURCES = ['', 'Referral', 'Google', 'Facebook / Instagram', 'Website', 'Door knocking', 'Door hanger / flyer', 'Repeat customer', 'Other'];
 const DEFAULT_CATEGORIES = ['Materials & Supplies', 'Fuel', 'Vehicle Repairs & Maintenance', 'Tools & Equipment', 'Subcontractors',
   'Wages & Payroll', 'Insurance', 'Advertising & Marketing', 'Software & Subscriptions', 'Phone & Internet',
@@ -123,12 +124,12 @@ const PAY_METHODS = ['e-Transfer', 'Cash', 'Cheque', 'Credit card', 'Debit', 'Ba
 
 function blank() {
   return { settings: { ...DEFAULT_SETTINGS }, categories: [...DEFAULT_CATEGORIES], customers: [], services: [], jobs: [],
-    quotes: [], invoices: [], expenses: [], incomes: [], mileage: [], leads: [], tasks: [], team: [], timeEntries: [], subscriptions: [], planTemplates: [], pins: [], messages: [], blasts: [] };
+    quotes: [], invoices: [], expenses: [], incomes: [], mileage: [], leads: [], tasks: [], team: [], timeEntries: [], subscriptions: [], planTemplates: [], pins: [], messages: [], blasts: [], territories: [], calls: [], feedback: [] };
 }
 function normalize(d) {
   const b = blank();
   const out = { ...b, ...d, settings: { ...b.settings, ...(d.settings || {}) } };
-  for (const k of ['customers', 'services', 'jobs', 'quotes', 'invoices', 'expenses', 'incomes', 'mileage', 'categories', 'leads', 'tasks', 'team', 'timeEntries', 'subscriptions', 'planTemplates', 'pins', 'messages', 'blasts'])
+  for (const k of ['customers', 'services', 'jobs', 'quotes', 'invoices', 'expenses', 'incomes', 'mileage', 'categories', 'leads', 'tasks', 'team', 'timeEntries', 'subscriptions', 'planTemplates', 'pins', 'messages', 'blasts', 'territories', 'calls', 'feedback'])
     if (!Array.isArray(out[k])) out[k] = b[k];
   const OLD_TPL = { tplQuote: 'Hi {first}, thanks for the opportunity! Here is quote {number} from {business} for {total}, valid until {valid}.\n\nView it and approve online: {link}\n\n{signature}',
     tplQuoteFollow: 'Hi {first}, just following up on quote {number} for {total}. Any questions? Reply any time and we can get you on the schedule.\n{signature}' };
@@ -237,6 +238,8 @@ let saveTimer = 0;
 /** Saves are batched (a big business is many MB): changes in quick succession are written once. */
 function save() {
   if (typeof scheduleSync === 'function') scheduleSync();
+  if (typeof scheduleAuto === 'function' && !syncQuiet) scheduleAuto();
+  if (typeof scheduleCrew === 'function' && !syncQuiet) scheduleCrew();
   clearTimeout(saveTimer); saveTimer = setTimeout(flushSave, 120);
 }
 function flushSave() {
@@ -1365,6 +1368,253 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 window.addEventListener('online', () => syncNow());
 
 /* =====================================================================
+ * Automations: texts your server sends on its own, even when this app is closed.
+ * The app works out what should go out in the next week and hands that list to the server;
+ * anything that no longer applies (quote approved, job cancelled) simply drops off the list.
+ * ===================================================================== */
+const AUTO_DEFAULTS = { remind: true, rate: true, quote: true, overdue: false, remindHour: 17 };
+const autoCfg = () => ({ ...AUTO_DEFAULTS, ...(db.settings.auto || {}) });
+const autoOn = () => serverHas('auto') && Object.entries(autoCfg()).some(([k, v]) => k !== 'remindHour' && v);
+const at = (date, hour, min = 0) => new Date(`${date}T${pad(hour)}:${pad(min)}`).toISOString();
+async function automationQueue() {
+  const a = autoCfg(), t = today(), now = Date.now(), out = [];
+  const add = (id, c, body, when, kind, ref) => { if (c?.phone && Date.parse(when) > now - 60e3 && Date.parse(when) < now + 8 * 864e5) out.push({ id, to: c.phone, body, at: when, kind, ref }); };
+  if (a.remind) for (const j of db.jobs) {
+    if (j.status !== 'scheduled' || !j.date || j.date <= t || j.remindedAt || j.noRemind) continue;
+    const c = cust(j.customerId);
+    add(`remind:${j.id}:${j.date}`, c, reminderText(j), at(addDays(j.date, -1), +a.remindHour || 17), 'remind', j.id);
+  }
+  if (a.rate) for (const j of db.jobs) {
+    if (j.status !== 'completed' || j.reviewAskedAt || !j.completedAt || daysBetween(j.completedAt, t) > 2) continue;
+    const c = cust(j.customerId); if (!c?.phone || c.noPromo) continue;
+    const done = j.finishedAt ? new Date(j.finishedAt).getTime() : Date.parse(at(j.completedAt, 12));
+    add(`rate:${j.id}`, c, fillTemplate('tplFeedback', { ...custVars(c), link: await feedbackLink(j) }), new Date(Math.max(done + 2 * 3600e3, now + 5 * 60e3)).toISOString(), 'rate', j.id);
+  }
+  if (a.quote) for (const q of db.quotes) {
+    if (q.status !== 'sent' || !q.sentAt || q.followedUpAt || q.changeRequest) continue;
+    add(`qfu:${q.id}`, cust(q.customerId), docMessage('quote', q, 'followup', await payUrlFor('quote', q)), at(addDays(q.sentAt, 3), 10), 'quote', q.id);
+  }
+  if (a.overdue) for (const i of db.invoices) {
+    if (!isOpenInv(i) || !i.dueDate || i.remindedAt) continue;
+    add(`od:${i.id}:${i.dueDate}`, cust(i.customerId), docMessage('invoice', i, 'reminder', stripeOn() ? i.checkout?.url || '' : ''), at(addDays(i.dueDate, 3), 10), 'overdue', i.id);
+  }
+  return out;
+}
+let autoTimer = 0;
+const scheduleAuto = () => { if (!serverHas('auto')) return; clearTimeout(autoTimer); autoTimer = setTimeout(pushAutomations, 4000); };
+async function pushAutomations() {
+  if (!serverHas('auto')) return;
+  try { const items = autoOn() ? await automationQueue() : []; await payApi('/auto', { items }); db.settings.autoPushedAt = Date.now(); db.settings.autoQueued = items.length; }
+  catch { /* try again after the next change */ }
+}
+/** The server sent an automated text: show it in Messages and remember it was done. */
+function addAutoSent(x) {
+  const c = custByPhone(x.to);
+  const kind = x.autoKind;
+  logMsg({ customerId: c?.id || '', phone: x.to, dir: 'out', body: x.body, via: 'sms', status: x.ok ? 'sent' : 'failed', error: x.error, auto: kind, at: x.at });
+  if (x.ok) {
+    const j = byId('jobs', x.ref), q = byId('quotes', x.ref), i = byId('invoices', x.ref);
+    if (kind === 'remind' && j) j.remindedAt = today();
+    if (kind === 'rate' && j) j.reviewAskedAt = today();
+    if (kind === 'quote' && q) q.followedUpAt = today();
+    if (kind === 'overdue' && i) i.remindedAt = today();
+  } else if (String(x.code) === '21610' && c) c.noPromo = true;
+}
+function autoSettingsHTML() {
+  const a = autoCfg(), on = serverHas('auto');
+  const row = (k, title, sub) => `<label class="check full"><input type="checkbox" name="auto_${k}" ${a[k] ? 'checked' : ''} ${on ? '' : 'disabled'}> <span><b>${title}</b><br><span class="muted small">${sub}</span></span></label>`;
+  return `<div class="card" data-sec="messages"><h2>Automatic texts</h2>
+    <p class="muted small">Sent by your server on their own, even when this app is closed. Each one goes out once, and anything that no longer applies (a quote that got approved, a job you cancelled) is skipped.</p>
+    ${on ? '' : `<div class="alert info">${icon('sms')}<span>Needs in-app texting. <button type="button" class="link-btn" data-act="textingSetup">Turn it on</button></span></div>`}
+    <div class="stack" style="gap:12px;margin-top:10px">
+      ${row('remind', 'Appointment reminders', `The evening before each visit, at ${fmtTime(pad(+a.remindHour || 17) + ':00')}`)}
+      <div class="field" style="max-width:220px;margin-left:56px"><label>Send reminders at</label><select name="auto_remindHour" ${on ? '' : 'disabled'}>${opts([15, 16, 17, 18, 19, 20].map(h => [String(h), fmtTime(pad(h) + ':00')]), String(a.remindHour))}</select></div>
+      ${row('rate', '“How did we do?” after each job', '2 hours after you mark a job complete. Happy customers are invited to post a Google review')}
+      ${row('quote', 'Quote follow-ups', '3 days after sending, if they haven’t approved it yet')}
+      ${row('overdue', 'Overdue invoice reminders', '3 days after the due date, with a pay-online link when Stripe is on')}
+    </div>
+    ${on && db.settings.autoPushedAt ? `<p class="muted small" style="margin-bottom:0">${db.settings.autoQueued || 0} text${db.settings.autoQueued === 1 ? '' : 's'} lined up for the coming week.</p>` : ''}</div>`;
+}
+
+/* ----- business calling through your Twilio number ----- */
+const callsOn = () => serverHas('calls') && !!db.settings.myCell;
+async function businessCall(phone) {
+  try { await payApi('/call', { to: phone, me: db.settings.myCell }); toast(`Your phone (${formatPhone(db.settings.myCell)}) will ring. Answer it to be connected.`); }
+  catch (e) { toast(e.message); }
+}
+document.addEventListener('click', e => {
+  const a = e.target.closest?.('a[href^="tel:"]');
+  if (!a || !state.loaded || !callsOn() || a.closest('.js-raw-tel')) return;
+  e.preventDefault();
+  const phone = decodeURIComponent(a.getAttribute('href').slice(4));
+  const wrap = document.createElement('div'); wrap.className = 'menu';
+  wrap.innerHTML = `<button type="button" class="menu-item js-biz">${icon('phone')}Call from business number</button><a class="menu-item js-raw-tel" href="tel:${esc(phone)}">${icon('phone')}Call from my phone</a><button type="button" class="menu-item menu-cancel">Cancel</button>`;
+  actionSheet(wrap);
+  $('.sheet-backdrop:last-of-type .js-biz')?.addEventListener('click', () => businessCall(phone));
+}, true);
+function addCall(x) {
+  const phone = x.dir === 'in' ? x.from : x.to, c = custByPhone(phone);
+  (db.calls ||= []).push({ id: uid(), dir: x.dir, phone, customerId: c?.id || '', at: x.at, sid: x.sid });
+  return { name: c?.name || formatPhone(phone), dir: x.dir };
+}
+
+/* ----- integrations: leads in (Zapier, Facebook Lead Ads, website), events out (Zapier) ----- */
+async function saveServerConfig(cfg) { try { await payApi('/config', cfg); return true; } catch (e) { toast(e.message); return false; } }
+const leadHookUrl = () => db.settings.hookKey && stripeOn() ? `${serverBase()}/public/lead?key=${db.settings.hookKey}` : '';
+function postHook(event, data) {
+  const u = safeUrl(db.settings.zapierHook); if (!u) return;
+  try { fetch(u, { method: 'POST', mode: 'no-cors', body: JSON.stringify({ event, at: new Date().toISOString(), business: db.settings.businessName || '', ...data }) }); } catch { /* best effort */ }
+}
+function integrationsHTML() {
+  const s = db.settings, hook = leadHookUrl();
+  return `<div class="card" data-sec="lists"><h2>Integrations</h2>
+    <h3 class="group-label" style="margin-top:0">Leads coming in (Facebook Lead Ads, website forms, Zapier)</h3>
+    ${serverHas('hooks') ? (hook ? `<p class="muted small">In Zapier, make a Zap: <b>Facebook Lead Ads → New Lead</b> (or any form app), then <b>Webhooks by Zapier → POST</b> to this address, with fields <code>name</code>, <code>phone</code>, <code>email</code>, <code>address</code>, <code>service</code>, <code>notes</code>. New leads show up in Leads.</p>
+      <div class="row" style="flex-wrap:nowrap"><input readonly class="mono" value="${esc(hook)}" onfocus="this.select()"><button type="button" class="btn btn-sm js-copy-val">Copy</button></div>`
+      : `<div class="row">${btn('Make my lead address', 'makeHook', 'btn-sm btn-primary', 'type="button"', 'share')}</div>`)
+      : `<p class="muted small">Needs your server (Settings → Plans &amp; payments → Connect Stripe, or Messages → In-app texting).</p>`}
+    <h3 class="group-label">Sending events out (Zapier, Google Sheets, anything)</h3>
+    <p class="muted small">Paste a Zapier “Catch Hook” address and the app sends it new customers, new leads, approved quotes, completed jobs and paid invoices.</p>
+    ${field('Zapier webhook address (optional)', inp('zapierHook', s.zapierHook, 'type="url" placeholder="https://hooks.zapier.com/hooks/catch/…"'), 'full')}
+    <h3 class="group-label">Google Calendar</h3>
+    <p class="muted small">Each job has <b>Add to Google Calendar</b> under •••, and you can download your whole schedule for Google or Apple Calendar.</p>
+    <div class="row">${btn('Download schedule (.ics)', 'exportIcs', 'btn-sm', 'type="button"', 'calendar')}</div></div>`;
+}
+function callingHTML() {
+  const s = db.settings, hk = stripeOn() ? serverBase() + '/twilio/voice' : '';
+  return `<div class="card" data-sec="messages"><h2>Calling from your business number</h2>
+    <p class="muted small">Call customers so they see your business number, not your cell, and get calls to your business number on your cell. Calls show in each customer’s Messages history.</p>
+    ${serverHas('calls') ? `${field('Your cell phone (where calls ring)', inp('myCell', s.myCell, 'type="tel" placeholder="416-555-0123"'))}
+      <p class="muted small">So customers can call you back: in Twilio → Phone Numbers → your number → <b>Voice configuration</b> → “A call comes in”: Webhook, HTTP POST:</p>
+      <div class="row" style="flex-wrap:nowrap"><input readonly class="mono" value="${esc(hk)}" onfocus="this.select()"><button type="button" class="btn btn-sm js-copy-val">Copy</button></div>`
+      : `<div class="alert info">${icon('phone')}<span>Uses your Twilio number. <button type="button" class="link-btn" data-act="textingSetup">Set up in-app texting first</button></span></div>`}</div>`;
+}
+/** .ics file of upcoming jobs (Google Calendar → Settings → Import, or open on iPhone). */
+function exportIcs() {
+  const esc2 = s => String(s || '').replace(/[\\,;]/g, m => '\\' + m).replace(/\n/g, '\\n');
+  const dt = (d, t) => `${d.replace(/-/g, '')}T${(t || '09:00').replace(':', '')}00`;
+  const jobs = db.jobs.filter(j => j.date && j.date >= addDays(today(), -30) && j.status !== 'cancelled');
+  const ev = jobs.map(j => { const c = cust(j.customerId) || {}, end = j.end || (j.start ? `${pad((+j.start.slice(0, 2) + 1) % 24)}:${j.start.slice(3, 5)}` : '10:00');
+    return ['BEGIN:VEVENT', `UID:${j.id}@business-hub`, `DTSTAMP:${new Date().toISOString().replace(/[-:]/g, '').slice(0, 15)}Z`, `DTSTART:${dt(j.date, j.start)}`, `DTEND:${dt(j.date, end)}`,
+      `SUMMARY:${esc2(`${j.title} · ${c.name || ''}`)}`, `LOCATION:${esc2(j.address || c.address)}`, `DESCRIPTION:${esc2([c.phone, j.assignedTo && 'Crew: ' + j.assignedTo, j.notes].filter(Boolean).join('\n'))}`, 'END:VEVENT'].join('\r\n'); });
+  const blob = new Blob([['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Business Hub//EN', `X-WR-CALNAME:${esc2(db.settings.businessName || 'Jobs')}`, ...ev, 'END:VCALENDAR'].join('\r\n')], { type: 'text/calendar' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'schedule.ics'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  toast(`${jobs.length} jobs exported`);
+}
+const gcalLink = j => { const c = cust(j.customerId) || {}, d = j.date.replace(/-/g, ''), s = (j.start || '09:00').replace(':', ''), e = (j.end || (j.start ? `${pad((+j.start.slice(0, 2) + 1) % 24)}:${j.start.slice(3, 5)}` : '10:00')).replace(':', '');
+  return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(`${j.title} · ${c.name || ''}`)}&dates=${d}T${s}00/${d}T${e}00&location=${encodeURIComponent(j.address || c.address || '')}&details=${encodeURIComponent([c.phone, j.notes].filter(Boolean).join('\n'))}`; };
+
+/* =====================================================================
+ * Crew app: each employee gets a private link that shows only their own jobs.
+ * Your server holds just that: their upcoming jobs (name, address, phone, notes). No prices,
+ * no other customers, no money. What they do (clock in/out, start/complete, notes) comes back here.
+ * ===================================================================== */
+const stampOf = isoStr => { const d = new Date(isoStr); return `${iso(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+function crewJobs(m) {
+  const from = addDays(today(), -1), to = addDays(today(), 14), name = m.name.toLowerCase();
+  return db.jobs.filter(j => j.date && j.date >= from && j.date <= to && j.status !== 'cancelled' && (j.assignedTo || '').toLowerCase() === name)
+    .sort((a, b) => (a.date + (a.start || '')).localeCompare(b.date + (b.start || '')))
+    .map(j => { const c = cust(j.customerId) || {}; return { id: j.id, title: j.title, date: j.date, start: j.start || '', end: j.end || '', status: j.status,
+      address: j.address || c.address || '', customer: c.name || '', phone: c.phone || '', notes: [j.notes, c.notes && `Customer notes: ${c.notes}`].filter(Boolean).join('\n').slice(0, 1500),
+      work: (j.items || []).map(i => i.desc).filter(Boolean).slice(0, 12) }; });
+}
+let crewTimer = 0;
+const scheduleCrew = () => { if (!serverHas('crew') || !db.team.some(m => m.crewToken)) return; clearTimeout(crewTimer); crewTimer = setTimeout(publishCrew, 5000); };
+async function publishCrew() {
+  if (!serverHas('crew')) return;
+  const s = db.settings, crew = db.team.filter(m => m.crewToken).map(m => ({ token: m.crewToken, memberId: m.id, name: m.name, jobs: crewJobs(m), clockedIn: openEntry(m.id)?.in || '' }));
+  if (!crew.length && !(s.crewRevoke || []).length) return;
+  try { await payApi('/crew/publish', { business: s.businessName || '', phone: s.phone || '', crew, revoke: s.crewRevoke || [] }); s.crewRevoke = []; quietSave(); } catch { /* next time */ }
+}
+const crewLinkOf = m => `${appBase()}crew.html#${btoa(unescape(encodeURIComponent(JSON.stringify({ s: serverBase(), t: m.crewToken, n: m.name })))).replace(/=+$/, '')}`;
+async function crewLinkSheet(m) {
+  if (!serverHas('crew')) return toast('The crew app needs your server: Settings → Plans & payments → Connect Stripe (or Messages → In-app texting)');
+  if (!m.crewToken) { m.crewToken = newToken() + newToken(); save(); }
+  await publishCrew();
+  const link = crewLinkOf(m), msg = `Hi ${firstName(m.name)}, here's your ${db.settings.businessName || 'work'} crew app. Open it on your phone, then Share → Add to Home Screen:\n${link}`;
+  modal({ title: `${firstName(m.name)}’s crew app`, noFoot: true, focus: false, body: `
+    <p class="muted small" style="margin-top:0">${esc(firstName(m.name))} sees only their own jobs for the next two weeks (address, customer phone, notes), and can clock in and out, start and complete jobs, and add notes. No prices, other customers or money. Their location is shared with you while they’re clocked in and the app is open.</p>
+    <div class="stack" style="gap:8px">
+      ${m.phone ? `<button type="button" class="btn btn-primary js-text">${icon('sms')}Text it to ${esc(firstName(m.name))}</button>` : ''}
+      <button type="button" class="btn ${m.phone ? '' : 'btn-primary'} js-copy">${icon('share')}Copy link</button>
+      <a class="btn" href="${esc(link)}" target="_blank" rel="noopener">Preview what ${esc(firstName(m.name))} sees ↗</a>
+      <button type="button" class="btn btn-danger js-off">Turn off this link</button></div>`,
+    onMount: (f, close) => {
+      $('.js-text', f)?.addEventListener('click', () => openSms(m.phone, msg));
+      $('.js-copy', f).addEventListener('click', async () => { try { await navigator.clipboard.writeText(link); toast('Link copied'); } catch { prompt('Copy this link:', link); } });
+      $('.js-off', f).addEventListener('click', () => {
+        if (!confirm(`Turn off ${m.name}’s crew link? It stops working right away. You can make a new one any time.`)) return;
+        (db.settings.crewRevoke ||= []).push(m.crewToken); delete m.crewToken; save(); publishCrew(); close(); render(); toast('Crew link turned off');
+      });
+    } });
+}
+/** Something an employee did in the crew app. Returns a short notice, or ''. */
+function applyCrewEvent(ev) {
+  const m = byId('team', ev.memberId); if (!m) return '';
+  const when = stampOf(ev.at), j = ev.jobId && byId('jobs', ev.jobId), where = ev.lat ? { lat: ev.lat, lng: ev.lng } : undefined;
+  if (ev.type === 'clockIn') {
+    if (openEntry(m.id)) return '';
+    db.timeEntries.push({ id: uid(), memberId: m.id, in: when, out: '', breakMin: 0, jobId: ev.jobId || '', approved: false, source: 'crew app', gpsIn: where });
+    return `${m.name} clocked in`;
+  }
+  if (ev.type === 'clockOut') { const t = openEntry(m.id); if (!t) return ''; t.out = when; t.gpsOut = where; return `${m.name} clocked out (${fmtHours(hoursOf(t))})`; }
+  if (ev.type === 'jobStatus' && j && ['in_progress', 'completed'].includes(ev.status) && j.status !== 'completed') {
+    j.status = ev.status;
+    if (ev.status === 'in_progress') { j.startedAt = when; j.finishedAt = ''; }
+    if (ev.status === 'completed') { j.completedAt = localDate(ev.at); j.finishedAt = when; j.startedAt ||= when; postHook('job.completed', { job: { title: j.title, date: j.date, customer: custName(j.customerId), value: jobValue(j), crew: m.name } }); }
+    return `${m.name} ${ev.status === 'completed' ? 'finished' : 'started'} ${j.title} for ${custName(j.customerId)}`;
+  }
+  if (ev.type === 'note' && j && ev.note) { j.notes = `${j.notes ? j.notes + '\n' : ''}[${m.name}, ${fmtDateShort(localDate(ev.at))} ${fmtClock(ev.at)}] ${ev.note}`; return `${m.name} added a note to ${j.title}`; }
+  return '';
+}
+/* Live map of the crew, and where each person went (route history). */
+function crewMapHTML(tabs) {
+  const crew = db.team.filter(m => m.crewToken);
+  const day = filt('team', 'mapDay', today()), who = filt('team', 'mapWho', crew[0]?.id || '');
+  return head('Team & time', '', 'Where your crew is, while they’re clocked in with the crew app open.') + `<div class="card">${tabs}
+    ${!serverHas('crew') ? `<div class="alert info">${icon('map')}<span>Needs your server. <button type="button" class="link-btn" data-act="textingSetup">Set it up</button></span></div>`
+      : !crew.length ? empty('map', 'Send your crew their app first (Team tab → a person → Crew app).') : `
+    <div class="toolbar"><input type="date" value="${day}" data-filter="team:mapDay" aria-label="Day">
+      <select data-filter="team:mapWho" aria-label="Route of">${opts(crew.map(m => [m.id, `${m.name}’s route`]), who)}</select>${btn('Refresh', 'crewMapRefresh', 'btn-sm', '', 'repeat')}</div>
+    <div id="crewMap" class="crew-map"><div class="map-loading">Loading map…</div></div>
+    <div class="js-crew-list" style="margin-top:10px"></div>`}</div>`;
+}
+let crewMap = null, crewMarks = [], crewMapTimer = 0;
+async function mountCrewMap() {
+  const el = $('#crewMap'); if (!el) return;
+  let ml; try { ml = await loadMapLib(); } catch { el.innerHTML = '<div class="map-loading">The map needs an internet connection.</div>'; return; }
+  if (!document.body.contains(el)) return;
+  el.innerHTML = '';
+  crewMap = new ml.Map({ container: el, center: (db.settings.mapCenter || '43.70,-79.42').split(',').map(Number).reverse(), zoom: 11, attributionControl: { compact: true },
+    style: { version: 8, sources: { osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, attribution: '© OpenStreetMap contributors' } }, layers: [{ id: 'osm', type: 'raster', source: 'osm' }] } });
+  crewMap.on('load', drawCrewMap);
+  crewMapTimer = setInterval(drawCrewMap, 60000);
+}
+async function drawCrewMap() {
+  if (!crewMap) return;
+  const crew = db.team.filter(m => m.crewToken), day = filt('team', 'mapDay', today()), who = filt('team', 'mapWho', crew[0]?.id || '');
+  let r;
+  try { r = await payApi(`/crew/locations?members=${crew.map(m => m.id).join(',')}&date=${day}&trail=1`); } catch (e) { $('.js-crew-list').innerHTML = `<p class="muted small">${esc(e.message)}</p>`; return; }
+  crewMarks.forEach(mk => mk.remove()); crewMarks = [];
+  const bounds = new maplibregl.LngLatBounds();
+  for (const loc of r.locations) {
+    const m = byId('team', loc.memberId); if (!m) continue;
+    const el = document.createElement('div'); el.className = 'crew-dot'; el.style.background = m.color; el.textContent = (m.name[0] || '?').toUpperCase();
+    el.title = `${m.name} · ${fmtClock(loc.last.at)}`;
+    crewMarks.push(new maplibregl.Marker({ element: el }).setLngLat([loc.last.lng, loc.last.lat]).addTo(crewMap)); bounds.extend([loc.last.lng, loc.last.lat]);
+  }
+  const trail = r.locations.find(x => x.memberId === who)?.trail || [];
+  const data = { type: 'Feature', geometry: { type: 'LineString', coordinates: trail.map(p => [p.lng, p.lat]) } };
+  if (crewMap.getSource('trail')) crewMap.getSource('trail').setData(data);
+  else { crewMap.addSource('trail', { type: 'geojson', data }); crewMap.addLayer({ id: 'trail', type: 'line', source: 'trail', paint: { 'line-color': byId('team', who)?.color || '#007aff', 'line-width': 4, 'line-opacity': .8 } }); }
+  trail.forEach(p => bounds.extend([p.lng, p.lat]));
+  if (!bounds.isEmpty()) crewMap.fitBounds(bounds, { padding: 50, maxZoom: 16, duration: 0 });
+  $('.js-crew-list').innerHTML = crew.map(m => { const loc = r.locations.find(x => x.memberId === m.id); const on = openEntry(m.id);
+    return `<div class="list-item"><span class="avatar sm" style="background:${m.color}">${esc(m.name[0])}</span><div class="grow"><div class="title">${esc(m.name)}</div>
+      <div class="muted small">${on ? `<span class="badge good">On the clock</span> since ${fmtClock(on.in)}` : 'Off the clock'}${loc ? ` · last seen ${fmtClock(loc.last.at)}` : day === today() ? ' · no location today' : ''}${loc && m.id === who ? ` · ${(loc.trail || []).length} points on the route` : ''}</div></div></div>`; }).join('');
+}
+
+/* =====================================================================
  * Views
  * ===================================================================== */
 const VIEWS = {};
@@ -1471,50 +1721,61 @@ VIEWS.dashboard = () => {
     `<div class="row hide-sm">${btn('Job', 'newJob', '', '', 'plus')}${btn('Quote', 'newQuote', '', '', 'plus')}${btn('Invoice', 'newInvoice', 'btn-primary', '', 'plus')}</div>`,
     `${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}${todayCount ? ` · ${plural(todayCount, 'job')} today` : ''}`) + welcome + `
   <div class="quick-actions show-sm">${btn('Job', 'newJob', '', '', 'calendar')}${btn('Quote', 'newQuote', '', '', 'quote')}${btn('Invoice', 'newInvoice', '', '', 'invoice')}${btn('Expense', 'newExpense', '', '', 'expense')}</div>
-  ${attn.length ? `<div class="card show-sm" style="margin-bottom:14px"><div class="card-head"><h2>Needs attention</h2></div><div class="attn">${attnHTML}</div></div>` : ''}
-  <div class="grid grid-5 dash-stats">
-    <a class="card stat" href="#/income" style="color:inherit"><div class="label"><span class="stat-ic" style="--tint:#34C759">${icon('income')}</span>Income this month</div><div class="value">${money(inc)}</div>
-      ${goal ? `<div class="progress" title="${goalPct}% of goal"><i style="width:${goalPct}%"></i></div><div class="sub">${goalPct}% of ${money(goal)} goal</div>`
-        : `<div class="sub">${delta === null ? 'Payments received' : `${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta)}% vs last month`}</div>`}</a>
-    <a class="card stat" href="#/expenses" style="color:inherit"><div class="label"><span class="stat-ic" style="--tint:#FF3B30">${icon('expense')}</span>Expenses this month</div><div class="value">${money(exp)}</div><div class="sub">${commissionsOwed(m0, m1) ? `incl. ${money(commissionsOwed(m0, m1))} commissions owed` : plural(db.expenses.filter(x => inRange(x.date, m0, m1)).length, 'expense')}</div></a>
-    <a class="card stat" href="#/reports" style="color:inherit"><div class="label"><span class="stat-ic" style="--tint:#007AFF">${icon('reports')}</span>Profit this month</div><div class="value" style="color:${inc - exp < 0 ? 'var(--bad)' : 'inherit'}">${money(inc - exp)}</div><div class="sub">${inc ? Math.round((inc - exp) / inc * 100) + '% margin' : '—'}</div></a>
-    <a class="card stat" href="#/team" data-tabset="team:tab:pay" style="color:inherit"><div class="label"><span class="stat-ic" style="--tint:#FF2D55">${icon('users')}</span>Paid to team this month</div><div class="value">${money(teamPaid)}</div>
-      <div class="sub">${teamOwed ? `<span style="color:var(--warn)">${money(teamOwed)} still owed</span>` : paidBy.length ? paidBy.slice(0, 2).map(([n, v]) => `${esc(n)} ${money(v)}`).join(' · ') : 'No payouts yet'}</div></a>
-    <a class="card stat" href="#/invoices" style="color:inherit"><div class="label"><span class="stat-ic" style="--tint:#FF9500">${icon('invoice')}</span>Owed to you</div><div class="value">${money(ar)}</div><div class="sub">${open.length} open · <span style="color:${overdue.length ? 'var(--bad)' : 'inherit'}">${overdue.length} overdue</span></div></a>
-  </div>
   <div class="dash-grid">
     <div class="stack">
-      <div class="card"><div class="card-head"><h2>Schedule</h2><a href="#/schedule" class="small">Open calendar →</a></div>
-        <h3 class="group-label" style="margin-top:0">Today</h3>
-        ${todayJobs.length ? todayJobs.map(jobListItem).join('') : `<p class="muted small" style="margin:4px 0 8px">Nothing booked today.</p>`}
-        ${laterJobs.length ? `<h3 class="group-label">Next 7 days</h3>${laterJobs.slice(0, 5).map(jobListItem).join('')}${laterJobs.length > 5 ? `<a class="small" href="#/schedule">+${laterJobs.length - 5} more</a>` : ''}` : ''}
-        ${!upcoming.length ? `<div style="margin-top:4px">${btn('Schedule a job', 'newJob', 'btn-sm', '', 'plus')}</div>` : ''}</div>
-      <div class="card"><div class="card-head"><h2>To-dos</h2><a href="#/tasks" class="small">All to-dos →</a></div>
-        ${quickTaskForm()}
-        ${todoItems.length ? todoItems.join('') : '<p class="muted small" style="margin:8px 0 0">Nothing due. Nice work! 🎉</p>'}</div>
+      ${attn.length ? dsec('attn', 'alert', '#FF9500', 'Needs attention', plural(attn.length, 'thing') + ' to do', (() => {
+        const rows = attnHTML.split(/(?=<(?:a|button) class="attn-row)/).filter(Boolean);
+        return `<div class="attn">${rows.slice(0, 3).join('')}</div>${rows.length > 3 ? `<details class="attn-rest"><summary>Show ${rows.length - 3} more</summary><div class="attn">${rows.slice(3).join('')}</div></details>` : ''}`;
+      })(), { open: true, n: attn.length }) : ''}
+      ${dsec('today', 'calendar', '#FF3B30', 'Schedule', todayJobs.length ? `${plural(todayJobs.length, 'job')} today${todayJobs[0].start ? ' · first at ' + fmtTime(todayJobs[0].start) : ''}` : laterJobs.length ? `Nothing today · ${plural(laterJobs.length, 'job')} this week` : 'Nothing booked',
+        `${todayJobs.length ? `<h3 class="group-label" style="margin-top:0">Today</h3>${todayJobs.map(jobListItem).join('')}` : ''}
+         ${laterJobs.length ? `<h3 class="group-label" ${todayJobs.length ? '' : 'style="margin-top:0"'}>Next 7 days</h3>${laterJobs.slice(0, 5).map(jobListItem).join('')}${laterJobs.length > 5 ? `<a class="small" href="#/schedule">+${laterJobs.length - 5} more</a>` : ''}` : ''}
+         <div class="row dsec-foot">${btn('Schedule a job', 'newJob', 'btn-sm', '', 'plus')}<a class="btn btn-sm" href="#/schedule">${icon('calendar')}Calendar</a></div>`, { open: todayJobs.length > 0, n: todayJobs.length })}
+      ${dsec('todo', 'todo', '#64D2FF', 'To-dos', todoItems.length ? `${plural(todoItems.length, 'thing')} due` : 'Nothing due 🎉',
+        `${quickTaskForm()}${todoItems.join('')}<div class="row dsec-foot"><a class="btn btn-sm" href="#/tasks">All to-dos</a></div>`, { open: todoItems.length > 0, n: todoItems.length })}
+      ${dsec('money', 'income', '#34C759', 'This month', `${money(inc)} in · ${money(inc - exp)} profit`, `
+        <div class="mini-stats">
+          <a class="mini-stat" href="#/income"><span>Income</span><b>${money(inc)}</b><em>${goal ? `${goalPct}% of ${money(goal)} goal` : delta === null ? 'Payments received' : `${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta)}% vs last month`}</em></a>
+          <a class="mini-stat" href="#/expenses"><span>Expenses</span><b>${money(exp)}</b><em>${commissionsOwed(m0, m1) ? `incl. ${money(commissionsOwed(m0, m1))} commissions` : plural(db.expenses.filter(x => inRange(x.date, m0, m1)).length, 'expense')}</em></a>
+          <a class="mini-stat" href="#/reports"><span>Profit</span><b style="color:${inc - exp < 0 ? 'var(--bad)' : 'var(--good)'}">${money(inc - exp)}</b><em>${inc ? Math.round((inc - exp) / inc * 100) + '% margin' : '—'}</em></a>
+          <a class="mini-stat" href="#/team" data-tabset="team:tab:pay"><span>Paid to team</span><b>${money(teamPaid)}</b><em>${teamOwed ? `<span style="color:var(--warn)">${money(teamOwed)} still owed</span>` : paidBy.length ? paidBy.slice(0, 2).map(([n, v]) => `${esc(n)} ${money(v)}`).join(' · ') : 'No payouts yet'}</em></a>
+          <a class="mini-stat" href="#/invoices"><span>Owed to you</span><b>${money(ar)}</b><em>${open.length} open · <span style="color:${overdue.length ? 'var(--bad)' : 'inherit'}">${overdue.length} overdue</span></em></a>
+        </div>
+        <div class="dsec-chart">${incExpChart(monthlyRows(monthsInRange(addMonths(monthStart(t), -5), t)))}</div>
+        <div class="row dsec-foot"><a class="btn btn-sm" href="#/reports">${icon('reports')}Reports</a></div>`, { open: !isPhone() })}
     </div>
     <div class="stack">
-      ${clockCard()}
-      ${knockCard}
-      ${attn.length ? `<div class="card hide-sm"><div class="card-head"><h2>Needs attention</h2></div><div class="attn">${attnHTML}</div></div>` : ''}
-      ${onClock.length ? `<div class="card"><div class="card-head"><h2>On the clock</h2><a href="#/team" class="small">Team →</a></div>
-        ${onClock.map(m => `<div class="list-item"><span class="avatar sm" style="background:${m.color}">${esc(m.name[0])}</span><div class="grow"><b>${esc(m.name)}</b>
-        <div class="muted small">since ${fmtClock(openEntry(m.id).in)}</div></div>${btn('Clock out', 'clockOut', 'btn-sm', `data-id="${m.id}"`)}</div>`).join('')}</div>` : ''}
-      <div class="card"><div class="card-head"><h2>Unpaid invoices</h2><a href="#/invoices" class="small">All →</a></div>
-        ${open.length ? open.sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || '')).slice(0, 5).map(i => `
+      ${dsec('clock', 'clock', '#5E5CE6', 'Time clock', (() => { const m = me(), e = m && openEntry(m.id); return e ? `On the clock · ${fmtHours(hoursOf(e))}` : 'Off the clock'; })() + (onClock.length ? ` · ${onClock.length} crew working` : ''),
+        clockCard() + (onClock.length ? onClock.map(m => `<div class="list-item"><span class="avatar sm" style="background:${m.color}">${esc(m.name[0])}</span><div class="grow"><b>${esc(m.name)}</b>
+          <div class="muted small">since ${fmtClock(openEntry(m.id).in)}</div></div>${btn('Clock out', 'clockOut', 'btn-sm', `data-id="${m.id}"`)}</div>`).join('') : ''), { open: false })}
+      ${db.pins.length ? dsec('knock', 'map', '#30B0C7', 'Door knocking', `Today ${kt.doors} doors · ${kt.sale} sales`, knockCard, { open: false }) : ''}
+      ${dsec('unpaid', 'invoice', '#FF9F0A', 'Unpaid invoices', open.length ? `${money(ar)} owed${overdue.length ? ` · ${overdue.length} overdue` : ''}` : 'All caught up',
+        open.length ? open.sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || '')).slice(0, 5).map(i => `
           <a class="list-item" href="#/invoices/${i.id}" style="color:inherit"><div class="grow"><div class="title">${esc(custName(i.customerId))}</div>
-          <div class="muted small">${esc(i.number)} · due ${fmtDate(i.dueDate)}</div></div><div class="right"><div class="num">${money(balance(i))}</div>${badge(invStatus(i))}</div></a>`).join('')
-          : '<p class="muted small" style="margin:0">All caught up. Nothing owing.</p>'}</div>
-      <div class="card"><div class="card-head"><h2>Open quotes</h2><a href="#/quotes" class="small">All →</a></div>
-        ${(() => { const qs = db.quotes.filter(q => ['draft', 'sent'].includes(quoteStatus(q))).slice(-5).reverse();
-          return qs.length ? qs.map(q => `<a class="list-item" href="#/quotes/${q.id}" style="color:inherit"><div class="grow"><div class="title">${esc(custName(q.customerId))}</div>
-          <div class="muted small">${esc(q.number)} · ${fmtDate(q.date)}</div></div><div class="right"><div class="num">${money(totals(q).total)}</div>${badge(quoteStatus(q))}</div></a>`).join('')
-          : '<p class="muted small" style="margin:0">No open quotes.</p>'; })()}</div>
+          <div class="muted small">${esc(i.number)} · due ${fmtDate(i.dueDate)}</div></div><div class="right"><div class="num">${money(balance(i))}</div>${badge(invStatus(i))}</div></a>`).join('') + `<div class="row dsec-foot"><a class="btn btn-sm" href="#/invoices">All invoices</a></div>`
+          : '<p class="muted small" style="margin:0">Nothing owing.</p>', { open: overdue.length > 0, n: overdue.length })}
+      ${(() => { const qs = db.quotes.filter(q => ['draft', 'sent'].includes(quoteStatus(q))); const recent = qs.slice(-5).reverse();
+        return dsec('quotes', 'quote', '#FF9500', 'Open quotes', qs.length ? `${plural(qs.length, 'quote')} · ${money(sum(qs, q => totals(q).total))}` : 'None open',
+          recent.length ? recent.map(q => `<a class="list-item" href="#/quotes/${q.id}" style="color:inherit"><div class="grow"><div class="title">${esc(custName(q.customerId))}</div>
+          <div class="muted small">${esc(q.number)} · ${fmtDate(q.date)}</div></div><div class="right"><div class="num">${money(totals(q).total)}</div>${badge(quoteStatus(q))}</div></a>`).join('') + `<div class="row dsec-foot"><a class="btn btn-sm" href="#/quotes">All quotes</a></div>`
+          : '<p class="muted small" style="margin:0">No open quotes.</p>', { open: false }); })()}
     </div>
-  </div>
-  <div class="card" style="margin-top:16px"><div class="card-head"><h2>Income vs expenses · last 6 months</h2><a href="#/reports" class="small">Reports →</a></div>
-    ${incExpChart(monthlyRows(monthsInRange(addMonths(monthStart(t), -5), t)))}</div>`;
+  </div>`;
 };
+/* Dashboard sections fold away: the header shows a one-line summary; tap to open. Your choices are remembered. */
+const dashOpen = (() => { try { return JSON.parse(localStorage.getItem('bizhub.dash') || '{}'); } catch { return {}; } })();
+function dsec(id, ic, tint, title, summary, body, { open = false, n = 0 } = {}) {
+  const isOpen = id in dashOpen ? dashOpen[id] : open;
+  return `<details class="card dsec" data-dsec="${id}" ${isOpen ? 'open' : ''}>
+    <summary class="dsec-head"><span class="dsec-ic" style="--tint:${tint}">${icon(ic)}</span>
+      <span class="grow"><b>${title}</b><span class="dsec-sum">${summary}</span></span>${n ? `<span class="dsec-n">${n}</span>` : ''}<span class="dsec-chev" aria-hidden="true"></span></summary>
+    <div class="dsec-body">${body}</div></details>`;
+}
+document.addEventListener('toggle', e => {
+  const d = e.target; if (!d.matches?.('details[data-dsec]')) return;
+  dashOpen[d.dataset.dsec] = d.open;
+  try { localStorage.setItem('bizhub.dash', JSON.stringify(dashOpen)); } catch { /* ignore */ }
+}, true);
 
 /* ----- to-do helpers ----- */
 function dueLabel(d) {
@@ -1551,10 +1812,73 @@ function routeUrl(jobs) {
   const dest = stops.pop();
   return `https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=${encodeURIComponent(dest)}${stops.length ? '&waypoints=' + encodeURIComponent(stops.slice(0, 9).join('|')) : ''}`;
 }
+/* ----- Route optimization: shortest driving order for a day's jobs ----- */
+const geoCache = () => (db.settings.geo ||= {});
+async function geocode(addr) {
+  const key = String(addr || '').trim().toLowerCase(); if (!key) return null;
+  if (geoCache()[key]) return geoCache()[key];
+  try {
+    const r = await fetch(`${db.settings.geocoder || 'https://photon.komoot.io'}/api/?q=${encodeURIComponent(addr)}&limit=1`).then(x => x.json());
+    const c = r.features?.[0]?.geometry?.coordinates; if (!c) return null;
+    return (geoCache()[key] = [c[1], c[0]]);
+  } catch { return null; }
+}
+const km = (a, b) => { const R = 6371, dLa = (b[0] - a[0]) * Math.PI / 180, dLo = (b[1] - a[1]) * Math.PI / 180;
+  const h = Math.sin(dLa / 2) ** 2 + Math.cos(a[0] * Math.PI / 180) * Math.cos(b[0] * Math.PI / 180) * Math.sin(dLo / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(h)); };
+/** Nearest neighbour, then 2-opt clean-up: a good route in a blink for a day's worth of stops. */
+function bestOrder(start, pts) {
+  const left = pts.map((p, i) => i), order = []; let cur = start;
+  while (left.length) { let bi = 0; left.forEach((i, k) => { if (km(cur, pts[i]) < km(cur, pts[left[bi]])) bi = k; }); const [i] = left.splice(bi, 1); order.push(i); cur = pts[i]; }
+  const len = o => o.reduce((d, i, k) => d + km(k ? pts[o[k - 1]] : start, pts[i]), 0);
+  for (let improved = true, guard = 0; improved && guard++ < 50;) {
+    improved = false;
+    for (let a = 0; a < order.length - 1; a++) for (let b = a + 1; b < order.length; b++) {
+      const o = [...order.slice(0, a), ...order.slice(a, b + 1).reverse(), ...order.slice(b + 1)];
+      if (len(o) + 0.01 < len(order)) { order.splice(0, order.length, ...o); improved = true; }
+    }
+  }
+  return { order, km: len(order) };
+}
+async function optimizeRoute(day) {
+  const jobs = db.jobs.filter(j => j.date === day && j.status !== 'cancelled').map(j => ({ j, addr: j.address || cust(j.customerId)?.address || '' })).filter(x => x.addr);
+  const m = modal({ title: 'Best driving order', noFoot: true, focus: false, body: '<p class="muted">Finding the stops…</p>' });
+  const pts = []; const missing = [];
+  for (const x of jobs) { const g = await geocode(x.addr); if (g) { pts.push(g); x.g = g; } else missing.push(x); }
+  const ok = jobs.filter(x => x.g);
+  let start = db.settings.address ? await geocode(db.settings.address) : null, from = 'your business address';
+  if (!start && lastPos) { start = lastPos; from = 'where you are'; }
+  if (!start) { start = ok[0]?.g; from = 'the first stop'; }
+  save();
+  if (ok.length < 2) { m.form.querySelector('.modal-body').innerHTML = '<p>Couldn’t find enough of these addresses on the map. Check the addresses are complete (street, city).</p>'; return; }
+  const before = ok.reduce((d, x, k) => d + km(k ? ok[k - 1].g : start, x.g), 0);
+  const { order, km: after } = bestOrder(start, ok.map(x => x.g));
+  const seq = order.map(i => ok[i]);
+  const url = `https://www.google.com/maps/dir/?api=1&travelmode=driving${db.settings.address ? '&origin=' + encodeURIComponent(db.settings.address) : ''}&destination=${encodeURIComponent(seq.at(-1).addr)}${seq.length > 1 ? '&waypoints=' + encodeURIComponent(seq.slice(0, -1).slice(0, 9).map(x => x.addr).join('|')) : ''}`;
+  m.form.querySelector('.modal-body').innerHTML = `
+    <p class="muted small" style="margin-top:0">Starting from ${from}. About <b>${after.toFixed(1)} km</b> of driving${before - after > 0.5 ? `, <b>${(before - after).toFixed(1)} km less</b> than the current order` : ''} (straight-line estimate).</p>
+    ${seq.map((x, i) => `<div class="list-item"><span class="leader-rank">${i + 1}</span><div class="grow"><div class="title">${esc(x.j.title)} · ${esc(custName(x.j.customerId))}</div><div class="muted small">${esc(x.addr)}${x.j.start ? ' · now ' + fmtTime(x.j.start) : ''}</div></div></div>`).join('')}
+    ${missing.length ? `<p class="muted small">Not on the map (check the address): ${missing.map(x => esc(custName(x.j.customerId))).join(', ')}</p>` : ''}
+    <div class="stack" style="gap:8px;margin-top:12px">
+      <a class="btn btn-primary" href="${esc(url)}" target="_blank" rel="noopener">${icon('route')}Open this route in Google Maps</a>
+      <button type="button" class="btn js-apply">${icon('clock')}Set start times in this order</button></div>`;
+  $('.js-apply', m.form).addEventListener('click', () => {
+    let t = seq.map(x => x.j.start).filter(Boolean).sort()[0] || '08:00';
+    const toMin = s => +s.slice(0, 2) * 60 + +s.slice(3, 5), toStr = n => `${pad(Math.floor(n / 60) % 24)}:${pad(n % 60)}`;
+    let cur = toMin(t);
+    seq.forEach((x, i) => {
+      if (i) cur += Math.max(10, Math.round(km(seq[i - 1].g, x.g) / 35 * 60 / 5) * 5); // drive time at ~35 km/h in town
+      const dur = x.j.start && x.j.end ? Math.max(15, toMin(x.j.end) - toMin(x.j.start)) : 60;
+      x.j.start = toStr(cur); x.j.end = toStr(cur + dur); cur += dur;
+    });
+    refresh(); m.close(); toast('Times updated in driving order');
+  });
+}
 function dayPanel(day, jobs) {
   const route = routeUrl(jobs);
   return `<div class="card"><div class="card-head"><h2>${fmtDateShort(day)}</h2><div class="row">
       ${route ? `<a class="btn btn-sm" target="_blank" rel="noopener" href="${route}">${icon('route')}Route</a>` : ''}
+      ${jobs.filter(j => j.status !== 'cancelled' && (j.address || cust(j.customerId)?.address)).length > 2 ? btn('Best order', 'optimizeRoute', 'btn-sm', `data-date="${day}"`, 'route') : ''}
+      ${db.team.some(m => m.phone && m.id !== db.settings.meId) && jobs.some(j => j.assignedTo && j.status === 'scheduled') ? btn('Text crew', 'crewSchedules', 'btn-sm', `data-date="${day}"`, 'sms') : ''}
       ${btn('Add job', 'newJob', 'btn-sm', `data-date="${day}"`, 'plus')}</div></div>
     ${jobs.length ? jobs.map(j => `<a class="agenda-item ${j.status}" href="#/jobs/${j.id}">
         <div class="agenda-time" style="${tcolor(j)}">${j.start ? fmtTime(j.start) : 'Any time'}${j.end ? `<span>${fmtTime(j.end)}</span>` : ''}</div>
@@ -1678,6 +2002,7 @@ function jobDetail(id) {
     j.status === 'completed' && !j.invoiceId && menuItem(j.noInvoice ? 'Needs an invoice' : 'No invoice needed', 'toggleNoInvoice', `data-id="${j.id}"`, 'invoice'),
     series && menuItem('Add visits to this plan', 'extendPlan', `data-id="${series.id}"`, 'repeat'),
     j.status !== 'cancelled' && j.status !== 'completed' && menuItem('Cancel job', 'jobStatus', `data-id="${j.id}" data-s="cancelled"`, 'alert'),
+    j.date && menuLink('Add to Google Calendar', gcalLink(j), 'calendar'),
     menuItem('Delete job', 'deleteJob', `data-id="${j.id}"`, 'trash', 'danger'),
   ]);
   const vars = { ...custVars(c), date: j.date ? fmtDateShort(j.date) : 'the scheduled day', time: j.start ? ' at ' + fmtTime(j.start) : '' };
@@ -1853,10 +2178,11 @@ VIEWS.team = () => {
   const tab = filt('team', 'tab', 'team');
   const ws = state.tsWeek || addDays(today(), -parseD(today()).getDay());
   const we = addDays(ws, 6);
-  const tabs = tabsHTML('team', 'tab', [['team', `Team (${db.team.length})`], ['time', 'Timesheets'], ['pay', 'Commissions']], tab);
+  const tabs = tabsHTML('team', 'tab', [['team', `Team (${db.team.length})`], ['time', 'Timesheets'], ['pay', 'Commissions'], ['live', 'Live map']], tab);
   if (tab === 'pay') return commissionsHTML(tabs);
+  if (tab === 'live') return crewMapHTML(tabs);
   if (tab === 'team') {
-    return head('Team & time', btn('Add team member', 'newMember', 'btn-primary', '', 'plus'), 'Your crew, their hours and who is working right now.') + `<div class="card">${tabs}
+    return head('Team & time', btn('Add team member', 'newMember', 'btn-primary', '', 'plus') + btn('Send tomorrow’s schedules', 'crewSchedules', '', '', 'sms'), 'Your crew, their hours and who is working right now.') + `<div class="card">${tabs}
       ${db.team.length ? `<div class="team-grid">${db.team.map(m => {
         const open = openEntry(m.id);
         const wk = sum(db.timeEntries.filter(t => t.memberId === m.id && inRange(localDate(t.in), ws, we)), hoursOf);
@@ -1868,7 +2194,8 @@ VIEWS.team = () => {
           <div class="small" style="margin:10px 0">${open ? `<span class="badge good">On the clock</span> since ${fmtClock(open.in)} · ${fmtHours(hoursOf(open))}` : '<span class="badge">Off the clock</span>'}</div>
           <div class="muted small">${fmtHours(wk)} this week · ${jobsToday} job${jobsToday === 1 ? '' : 's'} today</div>
           <div class="row" style="margin-top:10px">${open ? btn('Clock out', 'clockOut', 'btn-sm btn-primary', `data-id="${m.id}"`, 'clock') : btn('Clock in', 'clockIn', 'btn-sm', `data-id="${m.id}"`, 'clock')}
-            ${m.phone ? `<a class="btn btn-sm" href="tel:${esc(m.phone)}">${icon('phone')}Call</a><a class="btn btn-sm" href="${smsHref(m.phone, '')}">${icon('sms')}Text</a>` : ''}</div>
+            ${m.phone ? `<a class="btn btn-sm" href="tel:${esc(m.phone)}">${icon('phone')}Call</a><a class="btn btn-sm" href="${smsHref(m.phone, '')}">${icon('sms')}Text</a>` : ''}
+            ${m.id !== db.settings.meId ? btn(m.crewToken ? 'Crew app ✓' : 'Crew app', 'crewLink', 'btn-sm', `data-id="${m.id}"`, 'share') : ''}</div>
         </div>`;
       }).join('')}</div>` : empty('users', 'Add yourself and your crew to assign jobs, colour-code the calendar and track hours.', btn('Add team member', 'newMember', 'btn-sm'))}</div>`;
   }
@@ -1884,7 +2211,7 @@ VIEWS.team = () => {
   return head('Team & time', btn('Add time entry', 'newEntry', 'btn-primary', '', 'plus'), 'Hours worked, ready for payroll.') + `<div class="card">${tabs}
     <div class="cal-head"><div class="row" style="flex-wrap:nowrap"><button class="btn btn-sm" data-act="tsMove" data-n="-1" aria-label="Previous week">‹</button>
       <h2 class="cal-title">${fmtDateShort(ws)} – ${fmtDateShort(we)}</h2><button class="btn btn-sm" data-act="tsMove" data-n="1" aria-label="Next week">›</button></div>
-      <span class="spacer"></span>${unapproved.length ? btn(`Approve ${unapproved.length} entr${unapproved.length === 1 ? 'y' : 'ies'}`, 'approveWeek', 'btn-sm', '', 'check') : ''}</div>
+      <span class="spacer"></span>${unapproved.length ? btn(`Approve ${unapproved.length} entr${unapproved.length === 1 ? 'y' : 'ies'}`, 'approveWeek', 'btn-sm', '', 'check') : ''}${entries.length ? btn('Export CSV', 'exportTimesheet', 'btn-sm', '', 'download') : ''}</div>
     ${db.team.length ? `<div class="table-wrap"><table class="ts-table"><thead><tr><th>Team member</th>${days.map(d => `<th class="num">${parseD(d).toLocaleDateString(undefined, { weekday: 'short' })}<div class="muted">${+d.slice(8)}</div></th>`).join('')}<th class="num">Total</th><th class="num">Pay</th></tr></thead><tbody>
       ${rows.map(r => `<tr><td><span class="dot" style="background:${r.m.color}"></span><b>${esc(r.m.name)}</b>${r.pending ? ' <span class="badge warn">to approve</span>' : ''}</td>
         ${r.per.map(h => `<td class="num">${h ? h.toFixed(1) : '<span class="muted">–</span>'}</td>`).join('')}<td class="num"><b>${r.total.toFixed(1)}</b></td><td class="num">${r.pay ? money(r.pay) : '—'}</td></tr>`).join('')}
@@ -1898,6 +2225,11 @@ VIEWS.team = () => {
       <div class="right"><div class="num">${fmtHours(hoursOf(t))}</div>${!t.out ? '<span class="badge good">On the clock</span>' : t.approved ? '<span class="badge good">Approved</span>' : '<span class="badge warn">Pending</span>'}</div></div>`; }).join('')
       : '<p class="muted small">No time recorded this week. Use Clock in on the Team tab, or add an entry by hand.</p>'}
   </div>`;
+};
+VIEWS.team.mount = () => {
+  if (filt('team', 'tab', 'team') !== 'live') return null;
+  mountCrewMap();
+  return () => { clearInterval(crewMapTimer); crewMarks = []; if (crewMap) { try { crewMap.remove(); } catch { /* gone */ } crewMap = null; } };
 };
 function memberForm(m) {
   const isNew = !m; m ||= { color: TEAM_COLORS[db.team.length % TEAM_COLORS.length], role: 'Technician' };
@@ -2514,6 +2846,7 @@ async function receiveQuote(r) {
     q.depositInvoiceId = inv.id; extra = ` · deposit invoice ${inv.number} ready to send`;
   }
   save();
+  postHook('quote.approved', { quote: { number: q.number, customer: custName(q.customerId), total: totals(q).total } });
   return { ok: true, id: q.id, msg: `${r.name} approved ${q.number} (${money(totals(q).total)})${extra}` };
 }
 function activatePlan(p, quiet = false) {
@@ -2539,18 +2872,34 @@ function jobDoneSheet(j) {
     <div class="done-hero"><div class="req-check">✓</div><b>${esc(j.title)}</b><div class="muted small">${esc(c.name || '')}${j.price || (j.items || []).length ? ' · ' + money(totals(j).total) : ''}</div></div>
     <div class="stack" style="gap:10px">
       ${canInvoice ? `<button type="button" class="btn btn-primary btn-lg js-inv">${icon('invoice')}Create invoice</button>` : ''}
-      ${review ? `<button type="button" class="btn btn-lg js-review">${icon('star')}Ask ${esc(firstName(c.name))} for a review</button>` : ''}
+      ${review ? `<button type="button" class="btn btn-lg js-review">${icon('star')}Ask ${esc(firstName(c.name))} how we did</button>` : ''}
       ${next ? `<a class="btn btn-lg" href="#/jobs/${next.id}">${icon('truck')}Next job: ${esc(next.title)}${next.start ? ' · ' + fmtTime(next.start) : ''}</a>` : ''}
       <button type="button" class="btn btn-lg" data-close>Done</button>
     </div>`,
     onMount: (f, close) => {
       $('.js-inv', f)?.addEventListener('click', () => { close(); ACTIONS.jobToInvoice({ id: j.id }); });
       $('.js-review', f)?.addEventListener('click', () => {
-        j.reviewAskedAt = today(); save(); close();
-        openSms(c.phone, fillTemplate('tplReview', { ...custVars(c) }));
-        if (!s.reviewLink) setTimeout(() => toast('Tip: add your Google review link in Settings → Tax & money so it goes in the text.'), 1200);
+        close(); askFeedback(j);
+        if (!s.reviewLink) setTimeout(() => toast('Tip: add your Google review link in Settings → Tax & money so happy customers can post it.'), 1200);
       });
     } });
+}
+/* ----- dispatch: tell the crew about their jobs ----- */
+function dispatchText(m, jobs) {
+  const line = j => { const c = cust(j.customerId) || {}, addr = j.address || c.address || '';
+    return `• ${j.date ? fmtDateShort(j.date) : 'Date to be set'}${j.start ? ' ' + fmtTime(j.start) : ''}: ${j.title} for ${c.name || 'customer'}${addr ? `, ${addr}` : ''}${c.phone ? ` (${c.phone})` : ''}${j.notes ? `\n  Notes: ${String(j.notes).split('\n')[0].slice(0, 120)}` : ''}${addr ? `\n  Map: https://maps.google.com/?q=${encodeURIComponent(addr)}` : ''}`; };
+  return `Hi ${firstName(m.name)}, ${jobs.length === 1 ? 'you have a job' : `you have ${jobs.length} jobs`}:\n${jobs.map(line).join('\n')}\n– ${db.settings.businessName || 'the office'}`;
+}
+function offerDispatch(j, visits = 1) {
+  const m = memberByName(j?.assignedTo);
+  if (!m?.phone || m.id === db.settings.meId) return;
+  toast(`${m.name} is on this job`, { label: `Text ${firstName(m.name)}`, fn: () => openSms(m.phone, dispatchText(m, [j]) + (visits > 1 ? `\n(${visits} visits in this series)` : '')) });
+}
+function crewScheduleSheet(day = addDays(today(), 1)) {
+  const crew = db.team.filter(m => m.phone && m.id !== db.settings.meId).map(m => ({ m, jobs: db.jobs.filter(j => j.date === day && j.status === 'scheduled' && (j.assignedTo || '').toLowerCase() === m.name.toLowerCase()).sort((a, b) => (a.start || '').localeCompare(b.start || '')) })).filter(x => x.jobs.length);
+  if (!crew.length) return toast(`No crew jobs on ${fmtDateShort(day)} (or team members have no phone number)`);
+  batchTextSheet(`Send ${fmtDateShort(day)} schedules`, 'Each person gets only their own jobs, with addresses and map links.',
+    crew.map(x => ({ c: { name: x.m.name, phone: x.m.phone }, text: dispatchText(x.m, x.jobs), sub: `${x.jobs.length} job${x.jobs.length > 1 ? 's' : ''}`, done: () => { x.jobs.forEach(j => { j.dispatchedAt = today(); }); } })));
 }
 /* ----- visit reminders for tomorrow (like Homebase’s automatic reminders) ----- */
 const reminderJobs = () => db.jobs.filter(j => j.status === 'scheduled' && j.date === addDays(today(), 1) && !j.remindedAt && cust(j.customerId)?.phone);
@@ -2797,7 +3146,8 @@ function mapFrom(when = mapWhen()) {
 /** Pins shown on the map: knocked in the chosen window, plus any come-back that is due (so none get missed). */
 function mapPins() {
   const show = filt('canvass', 'show', 'all'), from = mapFrom(), t = today();
-  return db.pins.filter(p => (show === 'all' || p.status === show) &&
+  const rep = show.startsWith('rep:') ? show.slice(4) : '', terr = show.startsWith('terr:') ? byId('territories', show.slice(5)) : null;
+  return db.pins.filter(p => (show === 'all' || p.status === show || (rep && (p.history || []).some(h => h.rep === rep)) || (terr && inTerritory(p, terr))) &&
     (!from || ((p.history || []).at(-1)?.at || p.createdAt || '').slice(0, 10) >= from || (p.status === 'comeback' && p.comebackDate && p.comebackDate <= t)));
 }
 function mapLine() {
@@ -2810,25 +3160,31 @@ const dueBtn = () => { const n = comebacksDue().length; return n ? `<button type
 VIEWS.canvass = () => {
   const tab = filt('canvass', 'tab', 'map');
   const t = today(), td = knockStats(t, t, '');
-  const tabs = tabsHTML('canvass', 'tab', [['map', 'Map'], ['stats', 'Stats'], ['list', `Houses (${db.pins.length})`]], tab);
+  const tabs = tabsHTML('canvass', 'tab', [['map', 'Map'], ['stats', 'Stats'], ['list', `Houses (${db.pins.length})`], ['terr', `Territories (${db.territories.length})`], ['leaders', 'Leaderboard']], tab);
   const headSub = `Today: <b>${td.doors}</b> doors · <b>${td.sale}</b> sales · <b>${td.quote}</b> quotes · <b>${td.comeback}</b> come-backs`;
   if (tab === 'stats') return head('Door knocking', '', headSub) + `<div class="card">${tabs}${canvassStatsHTML()}</div>`;
   if (tab === 'list') return head('Door knocking', '', headSub) + `<div class="card">${tabs}${canvassListHTML()}</div>`;
+  if (tab === 'terr') return head('Door knocking', btn('Draw a territory', 'terrDrawFromList', 'btn-primary', '', 'plus'), headSub) + `<div class="card">${tabs}${territoriesHTML()}</div>`;
+  if (tab === 'leaders') return head('Door knocking', '', headSub) + `<div class="card">${tabs}${leaderboardHTML()}</div>`;
   const show = filt('canvass', 'show', 'all'), sat = state.mapStyle !== 'street';
   return `<div class="map-screen">
     <div id="canvassMap" class="map-full"><div class="map-loading">Loading map…</div></div>
     <div class="map-top">
-      <div class="map-row"><div class="map-seg glass">${[['map', 'Map'], ['stats', 'Stats'], ['list', 'Houses']].map(([k, l]) => `<button type="button" data-tab="canvass:tab:${k}" class="${k === 'map' ? 'active' : ''}">${l}</button>`).join('')}</div>
-        <select class="glass map-show js-map-show" aria-label="Which pins">${opts([['all', 'All pins'], ...KNOCK_ORDER.map(k => [k, KNOCK[k].short])], show)}</select></div>
+      <div class="map-row"><div class="map-seg glass">${[['map', 'Map'], ['stats', 'Stats'], ['terr', 'Areas']].map(([k, l]) => `<button type="button" data-tab="canvass:tab:${k}" class="${k === 'map' ? 'active' : ''}">${l}</button>`).join('')}</div>
+        <select class="glass map-show js-map-show" aria-label="Which pins">${opts([['all', 'All pins'], ...KNOCK_ORDER.map(k => [k, KNOCK[k].short])], show)}
+          ${knockReps().length ? `<optgroup label="By rep">${opts(knockReps().map(r => ['rep:' + r, r]), show)}</optgroup>` : ''}
+          ${db.territories.length ? `<optgroup label="Territory">${opts(db.territories.map(t => ['terr:' + t.id, t.name]), show)}</optgroup>` : ''}</select></div>
       <div class="map-seg map-when glass" role="group" aria-label="Show pins from">${MAP_WHEN.map(([k, l]) =>
         `<button type="button" data-act="mapWhen" data-v="${k}" class="${mapWhen() === k ? 'active' : ''}">${l}</button>`).join('')}</div>
     </div>
     <div class="map-ctrls glass">
       <button type="button" data-act="mapStyle" class="js-style" aria-label="${sat ? 'Show street map' : 'Show satellite'}" title="${sat ? 'Street map' : 'Satellite'}">${icon(sat ? 'map' : 'camera')}</button>
       <button type="button" data-act="mapLocate" aria-label="Show my location" title="My location">${icon('route')}</button>
+      <button type="button" data-act="terrDraw" aria-label="Draw a territory" title="Draw a territory">${icon('edit')}</button>
       <button type="button" data-act="mapNorth" class="js-compass hidden" aria-label="Point north" title="Point north">${COMPASS}</button>
     </div>
     <div class="map-hint js-map-hint">Tap a house to pin it · Two fingers to rotate</div>
+    <div class="terr-bar glass hidden js-terr-bar"><span class="js-terr-msg">Tap the map to outline the area</span><button type="button" class="btn btn-sm" data-act="terrUndo">Undo</button><button type="button" class="btn btn-sm" data-act="terrCancel">Cancel</button><button type="button" class="btn btn-sm btn-primary" data-act="terrDone">Done</button></div>
     <div class="map-bottom">
       <div class="map-stats glass js-map-stats">${mapLine()}</div>
       <div class="map-actions"><span class="js-due">${dueBtn()}</span><button type="button" class="btn btn-primary map-pin-btn" data-act="pinHere">${icon('map')}Pin my spot</button></div>
@@ -2842,6 +3198,60 @@ VIEWS.canvass.mount = () => {
   return destroyMap;
 };
 
+/* Map style. Satellite: photos at twice the usual detail (each 256 px photo drawn in 128 px, so
+ * the phone's sharp screen gets real pixels), with crisp street names, road lines and house numbers
+ * drawn as text on top. Street: a clean vector map with parks, water, 3D buildings when tilted.
+ * Labels and streets: OpenFreeMap (OpenStreetMap data), free and keyless. */
+const OFM = 'https://tiles.openfreemap.org';
+function mapStyleSpec(sat, esri) {
+  const vis = on => ({ visibility: on ? 'visible' : 'none' }), S = !sat, H = sat;
+  const font = ['Noto Sans Regular'], bold = ['Noto Sans Bold'];
+  const major = ['match', ['get', 'class'], ['motorway', 'trunk', 'primary'], true, false];
+  // width by zoom (zoom must be the outer part), wider for main roads
+  const rw = (ma, mb, a, b) => ['interpolate', ['exponential', 1.6], ['zoom'], 12, ['case', major, ma, a], 20, ['case', major, mb, b]];
+  return { version: 8, glyphs: `${OFM}/fonts/{fontstack}/{range}.pbf`,
+    sources: {
+      sat: { type: 'raster', tiles: [esri('World_Imagery')], tileSize: 128, maxzoom: 19, attribution: 'Imagery © Esri, Maxar, Earthstar Geographics' },
+      ofm: { type: 'vector', url: `${OFM}/planet`, attribution: '© OpenFreeMap © OpenStreetMap contributors' },
+    },
+    layers: [
+      // street map
+      { id: 's-bg', type: 'background', layout: vis(S), paint: { 'background-color': '#f5f3ef' } },
+      { id: 's-park', type: 'fill', source: 'ofm', 'source-layer': 'park', layout: vis(S), paint: { 'fill-color': '#d6ebcd' } },
+      { id: 's-green', type: 'fill', source: 'ofm', 'source-layer': 'landcover', filter: ['in', ['get', 'class'], ['literal', ['grass', 'wood', 'farmland']]], layout: vis(S), paint: { 'fill-color': '#dcedd3', 'fill-opacity': .8 } },
+      { id: 's-water', type: 'fill', source: 'ofm', 'source-layer': 'water', layout: vis(S), paint: { 'fill-color': '#a9d3f2' } },
+      { id: 's-road-case', type: 'line', source: 'ofm', 'source-layer': 'transportation', filter: ['!=', ['get', 'class'], 'rail'], layout: { ...vis(S), 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#d9d4cb', 'line-width': rw(3, 34, 1.5, 24) } },
+      { id: 's-road', type: 'line', source: 'ofm', 'source-layer': 'transportation', filter: ['!=', ['get', 'class'], 'rail'], layout: { ...vis(S), 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': ['case', major, '#ffe08a', '#ffffff'], 'line-width': rw(2, 30, .8, 20) } },
+      { id: 's-building', type: 'fill-extrusion', source: 'ofm', 'source-layer': 'building', minzoom: 14, layout: vis(S),
+        paint: { 'fill-extrusion-color': '#e2ded8', 'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6], 'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0], 'fill-extrusion-opacity': .9 } },
+      // satellite
+      { id: 'sat', type: 'raster', source: 'sat', layout: vis(H), paint: { 'raster-fade-duration': 150 } },
+      { id: 'h-road', type: 'line', source: 'ofm', 'source-layer': 'transportation', minzoom: 13, filter: ['!=', ['get', 'class'], 'rail'], layout: { ...vis(H), 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#ffffff', 'line-opacity': ['interpolate', ['linear'], ['zoom'], 13, .35, 18, .18], 'line-width': rw(1.5, 8, .6, 4) } },
+      // labels (both)
+      { id: 'road-label', type: 'symbol', source: 'ofm', 'source-layer': 'transportation_name', minzoom: 13,
+        layout: { 'symbol-placement': 'line', 'text-field': ['get', 'name'], 'text-font': font, 'text-size': ['interpolate', ['linear'], ['zoom'], 13, 11, 19, 15], 'text-max-angle': 30 },
+        paint: { 'text-color': sat ? '#ffffff' : '#4a4a4a', 'text-halo-color': sat ? 'rgba(0,0,0,.75)' : '#ffffff', 'text-halo-width': 1.6 } },
+      { id: 'house-number', type: 'symbol', source: 'ofm', 'source-layer': 'housenumber', minzoom: 17,
+        layout: { 'text-field': ['get', 'housenumber'], 'text-font': bold, 'text-size': ['interpolate', ['linear'], ['zoom'], 17, 11, 20, 15], 'text-allow-overlap': false },
+        paint: { 'text-color': sat ? '#ffffff' : '#6b6b6b', 'text-halo-color': sat ? 'rgba(0,0,0,.8)' : '#ffffff', 'text-halo-width': 1.6 } },
+      { id: 'place-label', type: 'symbol', source: 'ofm', 'source-layer': 'place', maxzoom: 16,
+        layout: { 'text-field': ['get', 'name'], 'text-font': bold, 'text-size': ['match', ['get', 'class'], ['city', 'town'], 16, 13], 'text-transform': 'uppercase', 'text-letter-spacing': .05 },
+        paint: { 'text-color': sat ? '#ffffff' : '#333333', 'text-halo-color': sat ? 'rgba(0,0,0,.7)' : '#ffffff', 'text-halo-width': 1.8 } },
+    ] };
+}
+/** Switch satellite ↔ street without reloading the map. */
+function applyMapMode(sat) {
+  if (!map?.isStyleLoaded()) return;
+  for (const l of map.getStyle().layers) {
+    if (l.id.startsWith('s-')) map.setLayoutProperty(l.id, 'visibility', sat ? 'none' : 'visible');
+    if (l.id === 'sat' || l.id.startsWith('h-')) map.setLayoutProperty(l.id, 'visibility', sat ? 'visible' : 'none');
+  }
+  const lbl = { 'road-label': ['#4a4a4a', '#ffffff'], 'house-number': ['#6b6b6b', '#ffffff'], 'place-label': ['#333333', '#ffffff'] };
+  for (const [id, [c, h]] of Object.entries(lbl)) { map.setPaintProperty(id, 'text-color', sat ? '#ffffff' : c); map.setPaintProperty(id, 'text-halo-color', sat ? 'rgba(0,0,0,.75)' : h); }
+}
 async function mountMap() {
   const el = $('#canvassMap'); if (!el) return;
   let ml;
@@ -2859,19 +3269,7 @@ async function mountMap() {
     m = map = new ml.Map({
       container: el, center, zoom: v.z ?? (lastPin ? 17.5 : 15), bearing: v.b || 0, pitch: v.p || 0, maxZoom: 21, maxPitch: 70,
       attributionControl: { compact: true }, dragRotate: true, touchPitch: true,
-      style: { version: 8,
-        sources: {
-          sat: { type: 'raster', tiles: [esri('World_Imagery')], tileSize: 256, maxzoom: 19, attribution: 'Imagery © Esri, Maxar, Earthstar Geographics' },
-          roads: { type: 'raster', tiles: [esri('Reference/World_Transportation')], tileSize: 256, maxzoom: 19 },
-          places: { type: 'raster', tiles: [esri('Reference/World_Boundaries_and_Places')], tileSize: 256, maxzoom: 19 },
-          osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 19, attribution: '© OpenStreetMap contributors' },
-        },
-        layers: [
-          { id: 'osm', type: 'raster', source: 'osm', layout: vis(!sat) },
-          { id: 'sat', type: 'raster', source: 'sat', layout: vis(sat) },
-          { id: 'roads', type: 'raster', source: 'roads', layout: vis(sat) },
-          { id: 'places', type: 'raster', source: 'places', layout: vis(sat) },
-        ] },
+      style: mapStyleSpec(sat, esri), fadeDuration: 150,
     });
   } catch {
     el.innerHTML = '<div class="map-loading">This browser can’t show the 3D map. Try Safari or Chrome.</div>'; return;
@@ -2889,12 +3287,121 @@ async function mountMap() {
     comp.firstElementChild.style.transform = `rotate(${-m.getBearing()}deg)`;
   };
   m.on('rotate', syncCompass); m.on('pitch', syncCompass); syncCompass();
-  m.on('click', e => { if (e.originalEvent?.target?.closest?.('.knock-pin')) return; dropPin(e.lngLat.lat, e.lngLat.lng); });
+  m.on('click', e => {
+    if (e.originalEvent?.target?.closest?.('.knock-pin')) return;
+    if (terrDraft) { terrDraft.push([e.lngLat.lng, e.lngLat.lat]); drawTerritories(); return; }
+    dropPin(e.lngLat.lat, e.lngLat.lng);
+  });
   m.on('load', () => {
-    drawPins(); if (!v.c && !lastPin) geoCtl.trigger();
+    drawPins(); drawTerritories();
+    if (state.focusTerr) { const t = byId('territories', state.focusTerr); state.focusTerr = ''; if (t) fitTerritory(t); } if (!v.c && !lastPin) geoCtl.trigger();
     el.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show'); // credits behind the (i) button
   });
   setTimeout(() => $('.js-map-hint')?.classList.add('fade'), 4500);
+}
+/* ----- Territories: areas drawn on the map, assigned to a rep ----- */
+let terrDraft = null, terrLabels = [];
+const knockReps = () => [...new Set([...db.pins.flatMap(p => (p.history || []).map(h => h.rep)), ...db.territories.map(t => t.rep)].filter(Boolean))].sort();
+/** Ray casting: is the pin inside the area? */
+function inTerritory(p, t) {
+  const pts = t.points || [], x = p.lng, y = p.lat; let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i], [xj, yj] = pts[j];
+    if (((yi > y) !== (yj > y)) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function territoryStats(t, from = '') {
+  const pins = db.pins.filter(p => inTerritory(p, t));
+  const ev = pins.flatMap(p => (p.history || []).filter(h => !from || h.at.slice(0, 10) >= from));
+  const last = ev.map(h => h.at).sort().at(-1) || '';
+  const sale = ev.filter(e => e.status === 'sale').length, answered = ev.filter(e => e.status !== 'nothome').length;
+  return { houses: pins.length, knocks: ev.length, sale, quote: ev.filter(e => e.status === 'quote').length, answered, last,
+    comeback: pins.filter(p => p.status === 'comeback').length, close: answered ? Math.round(sale / answered * 100) : 0,
+    fresh: pins.filter(p => !(p.history || []).some(h => h.at.slice(0, 10) >= addDays(today(), -60))).length };
+}
+function drawTerritories() {
+  if (!map || !window.maplibregl || !map.isStyleLoaded()) return;
+  const feats = db.territories.map(t => ({ type: 'Feature', properties: { color: t.color || '#007aff' }, geometry: { type: 'Polygon', coordinates: [[...t.points, t.points[0]]] } }));
+  if (terrDraft?.length) feats.push({ type: 'Feature', properties: { color: '#ff9500' }, geometry: terrDraft.length > 2 ? { type: 'Polygon', coordinates: [[...terrDraft, terrDraft[0]]] } : { type: 'LineString', coordinates: terrDraft.length > 1 ? terrDraft : [terrDraft[0], terrDraft[0]] } });
+  const data = { type: 'FeatureCollection', features: feats };
+  if (map.getSource('terr')) map.getSource('terr').setData(data);
+  else {
+    map.addSource('terr', { type: 'geojson', data });
+    map.addLayer({ id: 'terr-fill', type: 'fill', source: 'terr', filter: ['==', '$type', 'Polygon'], paint: { 'fill-color': ['get', 'color'], 'fill-opacity': .16 } });
+    map.addLayer({ id: 'terr-line', type: 'line', source: 'terr', paint: { 'line-color': ['get', 'color'], 'line-width': 3, 'line-dasharray': [2, 1] } });
+  }
+  terrLabels.forEach(m => m.remove()); terrLabels = [];
+  for (const t of db.territories) {
+    const c = t.points.reduce((a, [x, y]) => [a[0] + x / t.points.length, a[1] + y / t.points.length], [0, 0]);
+    const el = document.createElement('div'); el.className = 'terr-label'; el.style.setProperty('--c', t.color || '#007aff');
+    el.textContent = `${t.name}${t.rep ? ' · ' + t.rep : ''}`;
+    terrLabels.push(new maplibregl.Marker({ element: el }).setLngLat(c).addTo(map));
+  }
+  const bar = $('.js-terr-bar'); if (bar) { bar.classList.toggle('hidden', !terrDraft); $('.js-terr-msg', bar).textContent = !terrDraft ? '' : terrDraft.length < 3 ? `Tap the corners of the area (${terrDraft.length} so far, at least 3)` : `${terrDraft.length} corners · tap Done when it’s outlined`; }
+}
+function fitTerritory(t) {
+  if (!map) return;
+  const xs = t.points.map(p => p[0]), ys = t.points.map(p => p[1]);
+  map.fitBounds([[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]], { padding: 60, duration: 600 });
+}
+function territoryForm(t, points) {
+  const isNew = !t; t ||= { color: ['#007aff', '#34c759', '#ff9500', '#af52de', '#ff2d55', '#30b0c7'][db.territories.length % 6], points };
+  const reps = [...new Set([...db.team.filter(m => /sales|owner|manager/i.test(m.role || '') || true).map(m => m.name), ...knockReps()])];
+  modal({ title: isNew ? 'New territory' : 'Territory', body: `<div class="form-grid">
+    ${field('Name *', inp('name', t.name, 'required placeholder="e.g. Maple Heights north"'), 'full')}
+    ${field('Assigned rep', `<select name="rep">${opts([['', 'Not assigned'], ...reps.map(r => [r, r])], t.rep || '')}</select>`)}
+    <div class="field"><label>Colour</label><div class="row">${['#007aff', '#34c759', '#ff9500', '#af52de', '#ff2d55', '#30b0c7'].map(c => `<label class="swatch"><input type="radio" name="color" value="${c}" ${c === t.color ? 'checked' : ''}><span style="background:${c}"></span></label>`).join('')}</div></div>
+    ${field('Notes', `<textarea name="notes" rows="2" placeholder="e.g. Avoid Sundays, gated townhouses">${esc(t.notes)}</textarea>`, 'full')}</div>`,
+    footExtra: isNew ? '' : `<button type="button" class="btn btn-danger js-del">Delete</button>`,
+    onMount: (f, close) => $('.js-del', f)?.addEventListener('click', () => { const snap = snapshot(); db.territories = db.territories.filter(x => x.id !== t.id); close(); refresh(); drawTerritories(); undoToast(snap, 'Territory deleted'); }),
+    onSubmit: (f, d) => {
+      Object.assign(t, { name: d.name.trim(), rep: d.rep, color: d.color || t.color, notes: d.notes });
+      if (isNew) { t.id = uid(); t.createdAt = today(); db.territories.push(t); }
+      save(); render(); drawTerritories(); toast(isNew ? `${t.name} saved${t.rep ? ' and assigned to ' + t.rep : ''}` : 'Saved');
+    } });
+}
+function territoriesHTML() {
+  if (!db.territories.length) return empty('map', 'Draw areas on the map (a street, a subdivision, a neighbourhood), give each to a rep, and see how well it’s been covered.', btn('Draw a territory', 'terrDrawFromList', 'btn-sm btn-primary'));
+  const since = addDays(today(), -30);
+  return db.territories.map(t => {
+    const st = territoryStats(t), m = territoryStats(t, since);
+    const daysAgo = st.last ? daysBetween(st.last.slice(0, 10), today()) : null;
+    return `<div class="terr-row"><span class="terr-swatch" style="background:${t.color}"></span><div class="grow">
+      <div class="title">${esc(t.name)} ${t.rep ? `<span class="badge info">${esc(t.rep)}</span>` : '<span class="badge warn">Not assigned</span>'}</div>
+      <div class="muted small">${st.houses} houses knocked · ${st.sale} sales · ${st.close}% close rate · ${st.comeback} come-backs${daysAgo === null ? ' · never worked' : ` · last knocked ${daysAgo === 0 ? 'today' : daysAgo === 1 ? 'yesterday' : daysAgo + ' days ago'}`}</div>
+      <div class="muted small">Last 30 days: ${m.knocks} knocks, ${m.sale} sales · ${st.fresh} houses not visited in 60 days</div>
+      <div class="cover-bar" title="Houses visited in the last 60 days"><i style="width:${st.houses ? Math.round((st.houses - st.fresh) / st.houses * 100) : 0}%"></i></div></div>
+      <div class="row" style="flex-wrap:nowrap">${btn('Map', 'terrShow', 'btn-sm', `data-id="${t.id}"`)}${btn('Edit', 'terrEdit', 'btn-sm', `data-id="${t.id}"`)}</div></div>`;
+  }).join('') + '<p class="muted small" style="margin-top:12px">The bar shows how much of each area was visited in the last 60 days. Filter the map to one territory from the pin menu on the map.</p>';
+}
+function feedbackReportHTML(from, to) {
+  const list = (db.feedback || []).filter(f => inRange(f.at.slice(0, 10), from, to)).sort((a, b) => b.at.localeCompare(a.at));
+  if (!list.length) return '';
+  const avg = sum(list, f => f.rating) / list.length, happy = list.filter(f => f.rating >= 4).length;
+  return `<div class="card" style="margin-top:16px"><div class="card-head"><h2>Customer ratings</h2><span class="fb-avg">${avg.toFixed(1)} ★</span></div>
+    <div class="muted small" style="margin-bottom:8px">${list.length} rating${list.length > 1 ? 's' : ''} · ${Math.round(happy / list.length * 100)}% gave 4–5 stars</div>
+    ${list.slice(0, 8).map(f => `<div class="list-item"><span class="fb-mini">${'★'.repeat(f.rating)}<span>${'★'.repeat(5 - f.rating)}</span></span><div class="grow"><div class="title">${esc(custName(f.customerId))}</div>
+      <div class="muted small">${fmtDate(f.at.slice(0, 10))}${f.comment ? ' · “' + esc(f.comment) + '”' : ''}</div></div></div>`).join('')}</div>`;
+}
+/** Sales leaderboard: doors, conversations, sales and revenue sold per rep. */
+function leaderboardHTML() {
+  const period = filt('leaders', 'period', 'month');
+  const t0 = today();
+  const [from, to] = period === 'week' ? [addDays(t0, -parseD(t0).getDay()), t0] : period === 'year' ? periodRange('ytd') : period === 'all' ? ['', ''] : periodRange('this_month');
+  const reps = [...new Set([...knockReps(), ...db.jobs.map(j => j.salesRep), ...db.subscriptions.map(p => p.salesRep)].filter(Boolean))];
+  const rows = reps.map(r => {
+    const k = knockStats(from || '0000-01-01', to || '9999-12-31', r);
+    const sold = db.jobs.filter(j => j.salesRep === r && j.status !== 'cancelled' && inRange(j.createdAt || j.date, from, to));
+    const plans = db.subscriptions.filter(p => p.salesRep === r && ['active', 'sent'].includes(p.status) && inRange(p.activatedAt || p.createdAt || p.start, from, to));
+    const revenue = round2(sum(sold, jobValue) + sum(plans, p => planMonthly(p) * 12));
+    return { r, ...k, revenue, plans: plans.length, close: k.answered ? Math.round(k.sale / k.answered * 100) : 0, perDoor: k.doors ? revenue / k.doors : 0 };
+  }).sort((a, b) => b.revenue - a.revenue || b.sale - a.sale);
+  return `<div class="cal-head"><div class="seg">${[['week', 'Week'], ['month', 'Month'], ['year', 'Year'], ['all', 'All time']].map(([k, l]) => `<button data-tab="leaders:period:${k}" class="${period === k ? 'active' : ''}">${l}</button>`).join('')}</div></div>
+    ${rows.length ? `<div class="leaders">${rows.map((x, i) => `<div class="leader"><span class="leader-rank r${i + 1}">${i + 1}</span><div class="grow"><b>${esc(x.r)}</b>
+      <div class="muted small">${x.doors} doors · ${x.answered} talked to · ${x.sale} sales · ${x.quote} quotes · ${x.close}% close rate${x.plans ? ` · ${x.plans} plans` : ''}</div></div>
+      <div class="right"><div class="num"><b>${money(x.revenue)}</b></div><div class="muted small">${x.doors ? money(x.perDoor) + '/door' : 'sold'}</div></div></div>`).join('')}</div>
+      <p class="muted small">Revenue sold counts jobs where they’re the sales rep, plus a year of any service plans they sold.</p>` : empty('users', 'No sales activity yet. Pins your reps drop and jobs with a sales rep show up here.')}`;
 }
 function dropPin(lat, lng) {
   if (map && window.maplibregl) {
@@ -3114,7 +3621,7 @@ function relayFor(doc) {
 const awaitingAnswers = () => db.quotes.some(q => q.relayKey && ['sent', 'draft', 'expired'].includes(q.status)) || db.subscriptions.some(p => p.relayKey && ['sent', 'draft'].includes(p.status));
 async function checkRelay(notes) {
   const s = db.settings;
-  if (!relayOn() || !s.relayTopic || !(awaitingAnswers() || s.bookingKeys)) return;
+  if (!relayOn() || !s.relayTopic || !(awaitingAnswers() || s.bookingKeys)) return; // booking form or feedback may be out there
   const res = await fetch(`${(s.relayUrl || RELAY).replace(/\/+$/, '')}/${s.relayTopic}/json?poll=1&since=${encodeURIComponent(s.relaySince || '12h')}`);
   if (!res.ok) return;
   const msgs = (await res.text()).split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(m => m?.event === 'message');
@@ -3129,6 +3636,10 @@ async function checkRelay(notes) {
   for (const [mid, g] of Object.entries(pend)) {
     if (Object.keys(g.c).length < g.n) { if (Date.now() - g.at > 864e5) delete pend[mid]; continue; }
     delete pend[mid];
+    if (g.id === 'feedback') { // "How did we do?" ratings
+      try { const r = addFeedback(await BH.openFor(Array.from({ length: g.n }, (_, i) => g.c[i]).join(''), s.bookingKeys.priv)); if (r?.fresh) notes.push(`${r.c?.name || 'A customer'} rated you ${'★'.repeat(r.fb.rating)}`); } catch { /* not for us */ }
+      continue;
+    }
     if (g.id === 'request') { // booking form
       try { const lead = addBookingRequest(await BH.openFor(Array.from({ length: g.n }, (_, i) => g.c[i]).join(''), s.bookingKeys.priv)); if (lead) notes.push(`New booking request from ${lead.name}`); } catch { /* not for us */ }
       continue;
@@ -3157,6 +3668,7 @@ function addBookingRequest(r) {
   const existing = d10 && db.customers.find(c => digits10(c.phone) === d10);
   if (existing) { lead.customerId = existing.id; (existing.log ||= []).push({ id: uid(), date: today(), text: `Booking request online: ${lead.service || 'new work'}` }); }
   db.leads.push(lead); save();
+  postHook('lead.created', { lead: { name: lead.name, phone: lead.phone, email: lead.email, address: lead.address, service: lead.service, source: lead.source } });
   return lead;
 }
 async function bookingLink() {
@@ -3167,6 +3679,32 @@ async function bookingLink() {
     svc: db.services.filter(x => !x.addon).map(x => x.name).slice(0, 16), t: s.relayTopic, pk: s.bookingKeys.pub };
   if (s.relayUrl) payload.u = s.relayUrl; // shorter link (and QR code) for the usual relay
   return `${appBase()}request.html#${await BH.pack(payload)}`;
+}
+async function feedbackLink(j) {
+  const s = db.settings, c = cust(j.customerId) || {};
+  if (!s.relayTopic) relayFor({});
+  if (!s.bookingKeys) { s.bookingKeys = await BH.newKeyPair(); save(); }
+  const payload = { b: s.businessName || 'Our team', f: firstName(c.name), c: c.id, j: j.id, r: safeUrl(s.reviewLink), p: s.phone, x: { t: s.relayTopic, pk: s.bookingKeys.pub, ...(s.relayUrl ? { u: s.relayUrl } : {}) } };
+  return `${appBase()}feedback.html#${await BH.pack(payload)}`;
+}
+function addFeedback(r) {
+  const j = byId('jobs', r.j), c = cust(r.c) || (j && cust(j.customerId));
+  if (!r.rating || db.feedback?.some(f => f.at === r.at)) return null;
+  const fb = { id: uid(), at: r.at, rating: Math.max(1, Math.min(5, +r.rating)), comment: String(r.comment || '').slice(0, 2000), customerId: c?.id || '', jobId: j?.id || '' };
+  // the same rating can arrive twice (stars, then a comment): keep one, with the comment
+  const prev = (db.feedback ||= []).find(f => f.jobId && f.jobId === fb.jobId && f.customerId === fb.customerId);
+  if (prev) Object.assign(prev, fb, { id: prev.id }); else db.feedback.push(fb);
+  if (j) j.rating = fb.rating;
+  if (c && !prev) (c.log ||= []).push({ id: uid(), date: today(), text: `Rated us ${'★'.repeat(fb.rating)}${fb.comment ? `: “${fb.comment}”` : ''}` });
+  if (fb.rating <= 3 && !prev) db.tasks.push({ id: uid(), title: `Call ${c?.name || 'customer'} about their ${fb.rating}-star rating`, due: today(), customerId: c?.id || '', done: false, createdAt: today() });
+  save();
+  return { fb, c, fresh: !prev };
+}
+async function askFeedback(j) {
+  const c = cust(j.customerId); if (!c?.phone) return toast('No phone number for this customer');
+  const link = await feedbackLink(j);
+  j.reviewAskedAt = today(); save();
+  openSms(c.phone, fillTemplate('tplFeedback', { ...custVars(c), link }));
 }
 async function bookingShare() {
   const link = await bookingLink(), s = db.settings;
@@ -3208,6 +3746,10 @@ async function checkInbox(manual = false) {
     for (const it of r.items || []) {
       try {
         if (it.kind === 'sms') { const m = addInboundSms(it.from, it.body, it.at); if (m) notes.push(`New text from ${m.name}`); }
+        else if (it.kind === 'autosent') addAutoSent(it);
+        else if (it.kind === 'call') { const c = addCall(it); if (c.dir === 'in') notes.push(`Call from ${c.name}`); }
+        else if (it.kind === 'lead' && it.lead) { const l = addBookingRequest({ ...it.lead, services: it.lead.service ? [it.lead.service] : [], at: it.at }); if (l) { l.source = it.lead.source || l.source; l.notes = l.notes.replace('Booked online.', 'Came in through Zapier / Facebook.'); notes.push(`New lead: ${l.name}`); } }
+        else if (it.kind === 'crew' && typeof applyCrewEvent === 'function') { const n = applyCrewEvent(it); if (n) notes.push(n); }
         else if (it.kind === 'response' && it.data) {
           const res = it.data.k === 'quote' ? await receiveQuote(it.data) : await receivePlanQuiet(it.data);
           if (res.ok) notes.push(res.msg); else if (!res.already) notes.push(res.msg);
@@ -3354,6 +3896,31 @@ async function sendPayLink(inv) {
     } });
 }
 /** Has the customer paid through the link? Records the payment if so. */
+/** In person: the customer scans a QR code and pays on their own phone (Apple Pay, Google Pay or card). */
+async function payInPerson(inv) {
+  const amt = balance(inv), link = stripeOn() ? await ensurePayLink(inv).catch(e => { toast(e.message); return ''; }) : safeUrl(db.settings.paymentLink);
+  if (!link) return toast('Connect Stripe (Settings → Plans & payments), or add an online payment link, to take payments this way');
+  const m = modal({ title: `Collect ${money(amt)}`, noFoot: true, focus: false, cls: 'pay-sheet', body: `
+    <p class="muted small" style="margin-top:0;text-align:center">Ask ${esc(firstName(custName(inv.customerId)))} to point their phone camera at this code, then pay with Apple Pay, Google Pay or a card.</p>
+    <div class="qr-box pay-qr js-qr"><span class="muted small">Making the code…</span></div>
+    <div class="pay-amt">${money(amt)}<div class="muted small">${esc(inv.number)}</div></div>
+    <div class="js-pay-state muted small" style="text-align:center">${stripeOn() ? 'Waiting for payment… this updates by itself.' : 'Mark it paid once they’ve paid.'}</div>
+    <div class="stack" style="gap:8px;margin-top:12px">
+      ${stripeOn() ? '' : `<button type="button" class="btn btn-primary js-mark">Mark as paid</button>`}
+      <button type="button" class="btn js-text">${icon('sms')}Text them the link instead</button></div>`,
+    onMount: f => {
+      loadScript('https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js').then(() => {
+        const qr = window.qrcode(0, 'M'); qr.addData(link); qr.make(); $('.js-qr', f).innerHTML = qr.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
+      }).catch(() => { $('.js-qr', f).innerHTML = `<a href="${esc(link)}" target="_blank" rel="noopener">${esc(link)}</a>`; });
+      $('.js-text', f).addEventListener('click', () => { const c = cust(inv.customerId); if (c?.phone) openSms(c.phone, docMessage('invoice', inv, 'send', link)); else toast('No phone number for this customer'); });
+      $('.js-mark', f)?.addEventListener('click', () => { m.close(); paymentForm(inv); });
+      if (!stripeOn()) return;
+      const timer = setInterval(async () => {
+        if (!document.body.contains(f)) return clearInterval(timer);
+        if (await checkPayLink(inv, true)) { clearInterval(timer); $('.js-pay-state', f).innerHTML = '<b style="color:var(--good)">✓ Paid. Thank you!</b>'; setTimeout(() => { m.close(); render(); toast(`${money(amt)} received ✓`); }, 1400); }
+      }, 4000);
+    } });
+}
 async function checkPayLink(inv, quiet) {
   if (!stripeOn() || !inv.checkout?.id || inv.checkout.paid) return false;
   try {
@@ -3660,13 +4227,17 @@ VIEWS.customers = id => {
   if (id) return customerDetail(id);
   const q = filt('customers', 'q', '').toLowerCase(), sort = filt('customers', 'sort', 'name');
   const stats = allCustStats();
-  const list = db.customers.filter(c => !q || `${c.name} ${c.email} ${c.phone} ${c.address} ${c.tags}`.toLowerCase().includes(q))
+  const tag = filt('customers', 'tag', '');
+  const tagCounts = {}; db.customers.forEach(c => String(c.tags || '').split(/[,;]/).map(x => x.trim()).filter(Boolean).forEach(x => { tagCounts[x] = (tagCounts[x] || 0) + 1; }));
+  const tagList = Object.entries(tagCounts).sort((a, b) => b[1] - a[1]).slice(0, 12);
+  const list = db.customers.filter(c => (!q || `${c.name} ${c.email} ${c.phone} ${c.address} ${c.tags}`.toLowerCase().includes(q)) && (!tag || String(c.tags || '').split(/[,;]/).map(x => x.trim().toLowerCase()).includes(tag.toLowerCase())))
     .sort(sort === 'revenue' ? (a, b) => stats[b.id].paid - stats[a.id].paid : sort === 'owing' ? (a, b) => stats[b.id].owing - stats[a.id].owing
       : sort === 'recent' ? (a, b) => (b.createdAt || '').localeCompare(a.createdAt || '') : (a, b) => a.name.localeCompare(b.name));
   const pg = paged(list, 'customers');
   return head('Customers', btn('Import CSV', 'importCustomers', '', '', 'download') + btn('New customer', 'newCustomer', 'btn-primary', '', 'plus'), `${db.customers.length} total`) + `<div class="card">
     <div class="toolbar"><input type="search" placeholder="Search name, phone, email, address…" value="${esc(q)}" data-filter="customers:q">
       <select data-filter="customers:sort" style="width:auto" aria-label="Sort">${opts([['name', 'Sort: Name'], ['recent', 'Sort: Newest'], ['revenue', 'Sort: Top revenue'], ['owing', 'Sort: Owing']], sort)}</select></div>
+    ${tagList.length ? `<div class="tag-chips">${[['', 'All'], ...tagList.map(([t, n]) => [t, `${t} (${n})`])].map(([t, l]) => `<button type="button" class="chip-btn ${tag === t ? 'active' : ''}" data-tab="customers:tag:${esc(t)}">${esc(l)}</button>`).join('')}</div>` : ''}
     ${list.length ? `<div class="show-sm">${pg.rows.map(c => { const s = stats[c.id]; return `<a class="list-item" style="color:inherit" href="#/customers/${c.id}"><div class="grow">
       <div class="title">${esc(c.name)}</div><div class="muted small">${esc(c.phone || c.email || c.address || '')}</div></div>
       <div class="right">${s.owing > 0 ? `<div class="num" style="color:var(--bad)">${money(s.owing)}</div><div class="muted small">owing</div>` : `<div class="num muted">${money(s.paid)}</div>`}</div></a>`; }).join('')}</div>
@@ -3881,6 +4452,7 @@ function docView(type, id) {
   const actions = isInv
     ? (status === 'void' ? '' : (status !== 'paid' && defaultCard(d.customerId) ? a(`Charge ${esc(cardLabel(defaultCard(d.customerId)).replace(/^.* (••••)/, '$1'))}`, 'chargeCard', 'btn-primary', 'expense') : '') +
       (status !== 'paid' ? a('Record payment', 'recordPayment', defaultCard(d.customerId) ? '' : 'btn-primary', 'check') : '') +
+      (status !== 'paid' && (stripeOn() || db.settings.paymentLink) ? a('Collect in person', 'payInPerson', '', 'expense') : '') +
       (status === 'overdue' || status === 'partial' ? remind : status === 'paid' ? '' : send) + a('Print / PDF', 'docPrint', '', 'print'))
     : (['draft', 'sent', 'expired'].includes(status) ? a('Approve', 'quoteApprove', 'btn-primary', 'check') : '') +
       (status === 'approved' ? a('Schedule job', 'quoteToJob', 'btn-primary', 'calendar') + a('Convert to invoice', 'quoteToInvoice', '', 'invoice') : '') +
@@ -4029,6 +4601,7 @@ VIEWS.reports = () => {
     <div class="card stat"><div class="label">Jobs completed</div><div class="value">${jobsDone.length}</div><div class="sub">${jobsDone.length ? 'avg ' + money(sum(jobsDone, jobValue) / jobsDone.length) + ' / job' : '—'}</div></div>
   </div>
   <div class="card" style="margin-top:16px"><div class="card-head"><h2>Income vs expenses by month</h2></div>${incExpChart(monthlyRows(monthsInRange(from, to)))}</div>
+  ${feedbackReportHTML(from, to)}
   <div class="grid grid-2" style="margin-top:16px">
     <div class="card"><h2 style="margin-bottom:10px">Profit &amp; loss</h2>
       <table><tbody>
@@ -4135,12 +4708,14 @@ function threadView(key) {
   const phone = c?.phone || key.slice(1);
   if (c && key.startsWith('p')) db.messages.forEach(m => { if (threadKey(m) === key) m.customerId = c.id; }); // number now belongs to a customer
   const k = c ? c.id : key;
-  const msgs = db.messages.filter(m => threadKey(m) === k).sort((a, b) => a.at.localeCompare(b.at));
+  const callItems = (db.calls || []).filter(x => (c && x.customerId === c.id) || digits10(x.phone) === digits10(phone)).map(x => ({ ...x, call: true, dir: x.dir, body: '' }));
+  const msgs = [...db.messages.filter(m => threadKey(m) === k), ...callItems].sort((a, b) => a.at.localeCompare(b.at));
   let lastDay = '';
   const bubbles = msgs.map(m => {
     const day = localDate(m.at), sep = day !== lastDay ? `<div class="chat-day">${day === today() ? 'Today' : fmtDate(day)}</div>` : ''; lastDay = day;
+    if (m.call) return `${sep}<div class="call-line">${icon('phone')}${m.dir === 'in' ? 'Call from' : 'Call to'} ${esc(c?.name ? firstName(c.name) : formatPhone(m.phone))} · ${new Date(m.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</div>`;
     return `${sep}<div class="bubble ${m.dir} ${m.status === 'failed' ? 'failed' : ''}"><div class="bubble-text">${msgHTML(m.body)}</div>
-      <div class="bubble-meta">${new Date(m.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}${m.dir === 'out' ? ` · ${m.status === 'failed' ? `Not delivered: ${esc(m.error || '')}` : m.via === 'phone' ? 'from your phone' : m.via === 'email' ? 'email' : 'sent'}` : ''}${m.blastId ? ' · promo' : ''}</div></div>`;
+      <div class="bubble-meta">${new Date(m.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}${m.dir === 'out' ? ` · ${m.status === 'failed' ? `Not delivered: ${esc(m.error || '')}` : m.via === 'phone' ? 'from your phone' : m.via === 'email' ? 'email' : 'sent'}` : ''}${m.blastId ? ' · promo' : ''}${m.auto ? ' · automatic' : ''}</div></div>`;
   }).join('');
   const tpls = [['', 'Templates…'], ['tplOnWay', 'On my way'], ['tplAppt', 'Appointment reminder'], ['tplReview', 'Ask for a review'], ['tplQuoteFollow', 'Quote follow-up']];
   return head(esc(c?.name || formatPhone(phone)), (phone ? `<a class="btn" href="tel:${esc(phone)}">${icon('phone')}Call</a>` : '') + (c ? `<a class="btn" href="#/customers/${c.id}">${icon('users')}Customer</a>` : ''),
@@ -4376,6 +4951,8 @@ VIEWS.settings = () => {
         <div class="row" style="flex-wrap:nowrap;margin-top:6px"><input readonly value="${esc(stripeOn() ? serverBase() + '/twilio/inbound' : 'Connect your server first')}" onfocus="this.select()">${stripeOn() ? `<button type="button" class="btn btn-sm js-copy-val">Copy</button>` : ''}</div></li>
       <li>Tap <b>Check connection</b>. You should see “Texting on”.</li></ol></details>
     <div class="row" style="margin-top:12px">${btn('Check connection', 'stripeTestSave', 'btn-sm', '', 'check')}</div></div>
+  ${autoSettingsHTML().replace('class="card" data-sec="messages"', `class="card ${show('messages')}"`)}
+  ${callingHTML().replace('class="card" data-sec="messages"', `class="card ${show('messages')}"`)}
   <div class="card ${show('messages')}"><h2>Message templates</h2>
     <p class="muted small">Used when you text or email customers. Placeholders: <code>{first}</code> <code>{customer}</code> <code>{business}</code> <code>{number}</code> <code>{total}</code>
     <code>{balance}</code> <code>{due}</code> <code>{valid}</code> <code>{items}</code> <code>{date}</code> <code>{time}</code> <code>{pay}</code> <code>{review}</code> <code>{signature}</code></p>
@@ -4389,6 +4966,7 @@ VIEWS.settings = () => {
     ${field('One per line', `<textarea name="categories" rows="8">${esc(db.categories.join('\n'))}</textarea>`)}</div>
   <div class="row ${sec === 'data' ? 'hidden' : ''}" data-sec-save><button class="btn btn-primary" type="submit">Save settings</button></div>
   </form>
+  ${integrationsHTML().replace('class="card" data-sec="lists"', `class="card ${show('lists')}"`)}
   <div class="card ${show('data')}"><h2>Is my data safe?</h2><div class="js-safety"><span class="muted small">Checking…</span></div></div>
   <div class="card ${show('data')}"><h2>Sync your phone and computer</h2>
     ${syncOn() ? `<div class="stripe-status js-sync-state">${syncCfg().error ? `<span style="color:var(--bad)">${esc(syncCfg().error)}</span>` : `<span class="badge good">On</span> ${syncCfg().lastSync ? 'Last synced ' + esc(new Date(syncCfg().lastSync).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })) : 'Connected'}`}</div>
@@ -4464,6 +5042,12 @@ document.addEventListener('submit', e => {
   for (const k of ['taxRate', 'dueDays', 'mileageRate', 'nextInvoiceNo', 'nextQuoteNo', 'quoteValidDays', 'monthlyGoal', 'nextPlanNo', 'planTermMonths', 'planMinVisits', 'cancelFee']) if (k in d) d[k] = +d[k] || 0;
   for (const k of ['autoChargePlans', 'saveCardOnPay']) d[k] = !!d[k];
   if ('stripeUrl' in d) d.relay = !!d.relay;
+  if ('auto_remindHour' in d || serverHas('auto')) {
+    d.auto = { remind: !!d.auto_remind, rate: !!d.auto_rate, quote: !!d.auto_quote, overdue: !!d.auto_overdue, remindHour: +d.auto_remindHour || autoCfg().remindHour };
+    if (!serverHas('auto')) delete d.auto;
+  }
+  Object.keys(d).filter(k => k.startsWith('auto_')).forEach(k => delete d[k]);
+  if ('myCell' in d && d.myCell !== db.settings.myCell) setTimeout(() => saveServerConfig({ forwardTo: d.myCell, business: db.settings.businessName || '' }), 50);
   if ('stripeUrl' in d) { d.stripeUrl = d.stripeUrl.trim(); d.stripeToken = d.stripeToken.trim(); if (d.stripeUrl !== db.settings.stripeUrl || d.stripeToken !== db.settings.stripeToken) d.stripeStatus = null; }
   if ('planTerms' in d && d.planTerms.trim() === BH.DEFAULT_TERMS.trim()) d.planTerms = '';
   const oldAddress = db.settings.address;
@@ -4505,7 +5089,7 @@ function customerForm(c, onSaved) {
         if (dup && !confirm(`${dup.name} already has this phone number or email. Add a new customer anyway?`)) return false;
       }
       Object.assign(c, d, { name: d.name.trim(), email: d.email.trim(), phone: d.phone.trim() });
-      if (isNew) { c.id = uid(); c.createdAt = today(); db.customers.push(c); }
+      if (isNew) { c.id = uid(); c.createdAt = today(); db.customers.push(c); postHook('customer.created', { customer: { name: c.name, phone: c.phone, email: c.email, address: c.address } }); }
       save(); toast(isNew ? 'Customer added' : 'Customer saved');
       if (onSaved) onSaved(c); else render();
     } });
@@ -4642,9 +5226,11 @@ function jobForm(j, preset = {}) {
       const base = { customerId: d.customerId, title: d.title.trim(), date: d.date, start: d.start, end: d.end, address: d.address,
         assignedTo: d.assignedTo, status: d.status || j.status || 'scheduled', notes: d.notes, items, discount: +d.discount || 0, taxRate: d.taxRate === '' ? db.settings.taxRate : +d.taxRate,
         salesRep: d.salesRep || '', cleanerPct: d.cleanerPct === '' ? null : +d.cleanerPct, salesPct: d.salesPct === '' ? null : +d.salesPct };
+      const prevAssignee = j.assignedTo || '';
       if (!isNew) {
         const apply = d.applySeries ? later : [];
         Object.assign(j, base);
+        if (base.assignedTo && base.assignedTo !== prevAssignee) setTimeout(() => offerDispatch(j), 500);
         const { date: _d, status: _s, ...shared } = base;
         apply.forEach(x => Object.assign(x, { ...shared, items: structuredClone(items) }));
         save(); toast(apply.length ? `Job and ${apply.length} later visit(s) updated` : 'Job saved'); render(); return;
@@ -4662,6 +5248,7 @@ function jobForm(j, preset = {}) {
       if (j.leadId) { const l = byId('leads', j.leadId); if (l) { l.stage = 'won'; l.closedAt = today(); } }
       save(); toast(dates.length > 1 ? `${dates.length} visits scheduled` : d.date ? 'Job scheduled' : 'Job saved (no date yet)');
       go('#/jobs/' + firstId);
+      if (base.assignedTo) setTimeout(() => offerDispatch(byId('jobs', firstId), dates.length), 600);
     } });
 }
 
@@ -5033,11 +5620,22 @@ const ACTIONS = {
   mapStyle: (ds, el) => {
     state.mapStyle = state.mapStyle === 'street' ? 'sat' : 'street';
     const sat = state.mapStyle !== 'street';
-    if (map?.isStyleLoaded()) { map.setLayoutProperty('osm', 'visibility', sat ? 'none' : 'visible'); ['sat', 'roads', 'places'].forEach(l => map.setLayoutProperty(l, 'visibility', sat ? 'visible' : 'none')); }
+    applyMapMode(sat);
     el.innerHTML = icon(sat ? 'map' : 'camera'); el.setAttribute('aria-label', sat ? 'Show street map' : 'Show satellite');
     toast(sat ? 'Satellite view' : 'Street map');
   },
   mapNorth: () => map?.easeTo({ bearing: 0, pitch: 0, duration: 500 }),
+  optimizeRoute: ds => optimizeRoute(ds.date),
+  askFeedback: ds => askFeedback(byId('jobs', ds.id)),
+  payInPerson: ds => payInPerson(byId('invoices', ds.id)),
+  crewSchedules: ds => crewScheduleSheet(ds.date),
+  terrDraw: () => { terrDraft = []; drawTerritories(); toast('Tap the corners of the area on the map'); },
+  terrDrawFromList: () => { (state.filters.canvass ||= {}).tab = 'map'; render(); setTimeout(() => ACTIONS.terrDraw(), 600); },
+  terrUndo: () => { terrDraft?.pop(); drawTerritories(); },
+  terrCancel: () => { terrDraft = null; drawTerritories(); },
+  terrDone: () => { if (!terrDraft || terrDraft.length < 3) return toast('Tap at least 3 corners'); const pts = terrDraft; terrDraft = null; drawTerritories(); territoryForm(null, pts); },
+  terrEdit: ds => territoryForm(byId('territories', ds.id)),
+  terrShow: ds => { (state.filters.canvass ||= {}).tab = 'map'; state.focusTerr = ds.id; (state.filters.canvass).show = 'terr:' + ds.id; render(); },
   mapWhen: (ds, el) => {
     (state.filters.canvass ||= {}).when = ds.v;
     $$('.map-when button').forEach(b => b.classList.toggle('active', b === el));
@@ -5114,7 +5712,7 @@ const ACTIONS = {
   jobStatus: ds => {
     const j = byId('jobs', ds.id); j.status = ds.s;
     if (ds.s === 'in_progress') { j.startedAt = localStamp(); j.finishedAt = ''; }
-    if (ds.s === 'completed') { j.completedAt = today(); if (j.startedAt && !j.finishedAt) j.finishedAt = localStamp(); }
+    if (ds.s === 'completed') { j.completedAt = today(); if (j.startedAt && !j.finishedAt) j.finishedAt = localStamp(); postHook('job.completed', { job: { title: j.title, date: j.date, customer: custName(j.customerId), value: jobValue(j), crew: j.assignedTo } }); }
     if (ds.s === 'scheduled') { j.completedAt = ''; }
     refresh();
     if (ds.s === 'completed' && j.planId) autoChargeVisit(j);
@@ -5179,6 +5777,19 @@ const ACTIONS = {
   hideSetup: () => { db.settings.hideSetup = true; refresh(); },
   hideInstall: () => { db.settings.hideInstall = true; refresh(); },
   quickSetup: () => quickSetupForm(),
+  exportTimesheet: () => {
+    const ws = state.tsWeek || addDays(today(), -parseD(today()).getDay()), we = addDays(ws, 6);
+    const rows = [['Team member', 'Date', 'In', 'Out', 'Break (min)', 'Hours', 'Job', 'Approved', 'Pay']];
+    db.timeEntries.filter(t => inRange(localDate(t.in), ws, we)).sort((a, b) => a.in.localeCompare(b.in)).forEach(t => {
+      const m = byId('team', t.memberId), j = t.jobId && byId('jobs', t.jobId), h = hoursOf(t);
+      rows.push([m?.name || '', localDate(t.in), t.in.slice(11, 16), t.out ? t.out.slice(11, 16) : '', +t.breakMin || 0, h.toFixed(2), j ? j.title : '', t.approved ? 'Yes' : 'No', m?.rate ? (h * m.rate).toFixed(2) : '']);
+    });
+    download(`timesheet-${ws}.csv`, csv(rows), 'text/csv');
+  },
+  crewLink: ds => crewLinkSheet(byId('team', ds.id)),
+  crewMapRefresh: () => drawCrewMap(),
+  makeHook: async () => { const k = newToken(); if (await saveServerConfig({ hookKey: k })) { db.settings.hookKey = k; save(); render(); toast('Lead address ready'); } },
+  exportIcs: () => exportIcs(),
   syncSetup: () => syncSetupForm(),
   syncPair: () => pairSheet(),
   syncNow: () => syncNow(true),
@@ -5644,6 +6255,8 @@ load().then(d => {
   takeSnapshot();
   setTimeout(() => checkInbox(), 1500);
   setTimeout(() => syncNow(), 800);
+  setTimeout(() => pushAutomations(), 3000);
+  setTimeout(() => publishCrew(), 3500);
   if (storageMode === 'local') toast('Private browsing detected: data may not be kept. Download backups often.');
 });
 navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear our data

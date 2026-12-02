@@ -23,7 +23,7 @@ const INBOX = {
 };
 const env = { STRIPE_SECRET_KEY: 'sk_test_mock', APP_TOKEN: 'test-token-123', ALLOWED_ORIGINS: 'http://localhost:8765',
   TWILIO_ACCOUNT_SID: 'ACtestonlyNotARealAccount', TWILIO_AUTH_TOKEN: 'twilio-secret', TWILIO_FROM: '+14165550100', INBOX };
-const smsLog = [];
+const smsLog = [], callLog = [];
 const relay = {}; // stand-in for ntfy.sh: topic -> messages
 const gists = {}, ghLog = [], ghStats = {}; let verN = 0; // stand-in for GitHub gists (with version history)
 const PAY_BASE = 'http://localhost:8787';
@@ -68,6 +68,7 @@ globalThis.fetch = async (url, opts = {}) => {
     const b = Object.fromEntries(new URLSearchParams(opts.body || ''));
     if (opts.headers?.Authorization !== 'Basic ' + btoa('ACtestonlyNotARealAccount:twilio-secret')) return new Response(JSON.stringify({ message: 'Authenticate', code: 20003 }), { status: 401 });
     if (b.To === '+14165550199') return new Response(JSON.stringify({ message: 'Attempt to send to unsubscribed recipient', code: 21610 }), { status: 400 });
+    if (u.pathname.endsWith('/Calls.json')) { callLog.push(b); return new Response(JSON.stringify({ sid: 'CA' + callLog.length, status: 'queued' }), { status: 201 }); }
     smsLog.push(b); return new Response(JSON.stringify({ sid: 'SM' + smsLog.length, status: 'queued' }), { status: 201 });
   }
   if (u.hostname !== 'api.stripe.com') return realFetch(url, opts);
@@ -79,6 +80,11 @@ globalThis.fetch = async (url, opts = {}) => {
 
 http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost:8787');
+  if (url.pathname.replace(/\/$/, '') === '/geo/api') { // stand-in for the address look-up: the house number sets the spot on a line
+    const q = url.searchParams.get('q') || '', n = +(q.match(/^(\d+)/) || [0, 0])[1];
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ features: n ? [{ geometry: { coordinates: [-79.40 + n / 1000, 43.70] } }] : [] })); return;
+  }
   if (url.pathname.startsWith('/gh/') || url.pathname.startsWith('/ghraw/')) {
     const head = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept, If-None-Match', 'Content-Type': 'application/json' }; // as GitHub's API allows
     const send = (code, obj) => { res.writeHead(code, head); res.end(typeof obj === 'string' ? obj : JSON.stringify(obj)); };
@@ -144,6 +150,13 @@ http.createServer(async (req, res) => {
     } else if (url.pathname === '/__mock/log') out = log;
     else if (url.pathname === '/__mock/sms-log') out = smsLog;
     else if (url.pathname === '/__mock/gists') out = { gists, ghLog, ghStats };
+    else if (url.pathname === '/__mock/calls') out = callLog;
+    else if (url.pathname === '/__mock/voice-in') { // someone calls the business number (signed like Twilio does)
+      const params = { From: q.from, CallSid: 'CAin' + Date.now() }, hookUrl = 'http://localhost:8787/twilio/voice';
+      const sig = createHmac('sha1', 'twilio-secret').update(hookUrl + Object.keys(params).sort().map(k => k + params[k]).join('')).digest('base64');
+      const r = await worker.fetch(new Request(hookUrl, { method: 'POST', body: new URLSearchParams(params).toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Twilio-Signature': sig } }), env);
+      out = { status: r.status, twiml: await r.text() };
+    } else if (url.pathname === '/__mock/cron') out = { sent: await worker.scheduled({}, env, { waitUntil: () => {} }) ?? 'ran' };
     else if (url.pathname === '/__mock/sms-in') {
       const params = { From: q.from, Body: q.body, MessageSid: 'SMin' + Date.now(), NumMedia: '0' };
       const hookUrl = 'http://localhost:8787/twilio/inbound';

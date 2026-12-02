@@ -9,5 +9,7 @@
     "ALLOWED_ORIGINS": "https://onelyonan.github.io"
   },
   // customers' approvals and text replies wait here until the app collects them
-  "kv_namespaces": [{ "binding": "INBOX" }]
+  "kv_namespaces": [{ "binding": "INBOX" }],
+  // automated texts (reminders, review requests, follow-ups) go out on this timer
+  "triggers": { "crons": ["*/10 * * * *"] }
 }

@@ -10,13 +10,22 @@ A booking and business app for a home-services business (window cleaning, gutter
 - **Dashboard**: income, expenses, profit after commissions, paid to team, and money owed, plus a "Needs attention" list, today's schedule, to-dos and the time clock.
 - **Schedule**: month, week and day views with team colours. Drag a job to another day to reschedule it. One-tap route for the day in Google Maps.
 - **Jobs**: price, cleaner and sales-rep commission, photos, job timer, quick texts (confirm, on my way, review request) and job profit.
-- **Finishing a job**: one tap to create the invoice, ask for a review or go to the next job.
+- **Finishing a job**: one tap to create the invoice, ask “How did we do?” or go to the next job.
+- **Best driving order** for a day's jobs (opens in Google Maps, can set the times), and **Text crew** their schedules with addresses and map links. Assigning a job offers to text that person.
+- **Ratings**: a “How did we do?” page. Happy customers are invited to post a Google review; unhappy ones can tell you privately first (the Google link stays available, as Google requires). Ratings show in Reports.
+- **Collect in person**: a QR code the customer scans to pay with Apple Pay, Google Pay or a card; the invoice marks itself paid.
+- **Crew app**: each employee gets a private link with only their own jobs (no prices or other customers), clock in/out, start/complete and notes. **Live map** of the crew and their route for any day.
+- **Automatic texts** sent by your server even when the app is closed: appointment reminders, rating requests, quote follow-ups, overdue reminders.
+- **Business calling**: calls show your business number; calls to it ring your cell and appear in each customer's history.
+- **Integrations**: leads from Zapier / Facebook Lead Ads, events out to Zapier, Google Calendar (per job, or download the schedule), timesheet CSV export, customer tag filters.
 - **Batch texts**: remind tomorrow's customers, chase all overdue invoices (with pay links) and follow up all waiting quotes in one go.
 - **Repeat visits**: weekly, monthly or custom schedules (every N days, weeks or months on chosen weekdays, ending after a number of visits or on a date).
 - **To-dos** and a **time clock** with weekly timesheets.
 
 **Sales**
 - **Door knocking**: a full-screen satellite map like Apple Maps that you can rotate and tilt.
+  - **Territories**: draw areas on the map, assign each to a rep, and see coverage (houses knocked, sales, close rate, what hasn't been visited in 60 days). Filter the map by rep or territory.
+  - **Leaderboard**: doors, conversations, sales, close rate and revenue sold per rep, by week, month, year or all time.
   - Tap a house to pin it: ✓ yes, ✗ no, quoted, come back later or not home, with notes and a full knock history.
   - Show pins from today, this week, month, year or all time (today by default; come-backs that are due always show).
   - Stats by day, week, month and year, with a per-rep breakdown.

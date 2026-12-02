@@ -30,7 +30,7 @@ const check = (cond, msg) => { if (!cond) failures.push(msg); console.log(`${con
   check(await page.isVisible('text=Welcome!'), 'welcome card shown on first run');
   await page.click('button:has-text("Load sample data")');
   await page.waitForTimeout(300);
-  check(await page.isVisible('text=Income this month'), 'dashboard renders after sample data');
+  check(await page.isVisible('[data-dsec="money"]'), 'dashboard renders after sample data');
   await shot('dashboard');
 
   // Data survives a reload (IndexedDB)
@@ -209,6 +209,7 @@ const check = (cond, msg) => { if (!cond) failures.push(msg); console.log(`${con
   await page.waitForTimeout(150);
   check(await page.isVisible('#nav .clock-btn.on'), 'clock in from the menu button');
   await go('#/dashboard');
+  if (!(await page.isVisible('.clock-card'))) await page.click('[data-dsec="clock"] summary'); // dashboard sections fold away
   check(await page.isVisible('.clock-card.on'), 'dashboard shows on the clock');
   await page.click('.clock-card button:has-text("Clock out")'); await page.waitForTimeout(100);
   check(!(await page.isVisible('#nav .clock-btn.on')), 'clock out');

@@ -98,6 +98,17 @@ Send texts and promo blasts from a business number inside the app, and see custo
 
 **Promotions and the law:** in Canada, CASL says you need consent before sending promotional texts, and an easy way to opt out. Blasts add “Reply STOP to opt out.” by default. Anyone who replies STOP, or that you mark **Don't send promotions** on their customer page, is skipped automatically.
 
+## What else your server does
+
+Once your server has storage (the Deploy button sets it up) and texting is on, it also runs:
+
+- **Automatic texts** (Settings → Messages → Automatic texts): appointment reminders the evening before, “How did we do?” ratings after a job, quote follow-ups after 3 days, and overdue invoice reminders. A timer on the server sends each when it’s due, even when the app is closed. The Deploy button sets up the timer; if you set the server up by hand, add a **Cron Trigger** `*/10 * * * *` under your Worker’s **Settings → Triggers**.
+- **Calling** (Settings → Messages → Calling): add your cell number. Calls you make from the app show your business number; calls to your business number ring your cell. In Twilio → your number → **Voice configuration** → “A call comes in”: Webhook, HTTP POST, `https://<your worker address>/twilio/voice`.
+- **Crew app** (Team → a person → Crew app): a private link per employee showing only their own jobs, with clock in/out and job updates. Live locations show under Team → Live map.
+- **Leads from Zapier / Facebook Lead Ads** (Settings → Pipeline & lists → Integrations): tap **Make my lead address** and post leads to it from Zapier.
+
+**Free plan limits.** Cloudflare’s free plan allows 1,000 storage writes a day. Each crew location update, approval, text reply and automatic text uses one. That’s plenty for a small crew; if you outgrow it, Workers Paid ($5 USD a month) raises it to millions.
+
 ## Keeping it safe
 
 - Never share your secret key or app token, or paste them into messages.
