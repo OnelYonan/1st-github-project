@@ -212,6 +212,24 @@ const api = (path, body) => fetch(PAY + path, { method: body ? 'POST' : 'GET', h
   check(L.getHours() === 10 && L > hr(22) && E.getHours() === 9 && M.getHours() === 13, 'automatic texts are moved into 9 AM – 8 PM');
   check(ns.blastText('Hi {first}', { name: 'Ana Lopez' }, true, true) === 'Hi Ana\nReply STOP to opt out. / Répondez ARRÊT pour vous désabonner.', 'blasts can add the French opt-out line');
 
+  /* ---------- look & feel: timeline, next-up, celebration, brand ---------- */
+  await set(`const n = new Date(Date.now() + 50 * 60e3), p = x => String(x).padStart(2, '0'); const loc = n.getFullYear() + '-' + p(n.getMonth() + 1) + '-' + p(n.getDate());
+    d.jobs.push({ id: 'look1', customerId: d.customers[0].id, title: 'Look test job', date: loc, start: p(n.getHours()) + ':' + p(n.getMinutes()), status: 'scheduled', items: [{ desc: 'x', qty: 1, price: 100 }] });
+    d.settings.brandColor = '#e0457b'; return 1`);
+  await go('#/dashboard');
+  check(await page.isVisible('.next-up:has-text("Look test job")'), 'home shows the next job today with directions and a start button');
+  check((await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--brand').trim())) === '#e0457b', 'your brand colour is applied');
+  check((await page.getAttribute('link[rel="apple-touch-icon"]', 'href')).startsWith('data:image/png'), 'app icon is made from your brand');
+  await go('#/schedule'); await page.click('[data-act="calView"][data-v="day"]'); await page.click('[data-act="calToday"]');
+  check(await page.isVisible('.tl .tl-job:has-text("Look test job")') && await page.locator('.wstrip-d').count() === 7, 'day view shows a timeline with the job block and the week strip');
+  await page.click('[data-act="calView"][data-v="month"]');
+  const inv = await get(`d.invoices.find(i => (i.payments || []).reduce((a, p) => a + p.amount, 0) < 1 && i.items?.length)?.id`);
+  if (inv) {
+    await go('#/invoices/' + inv); await page.click('[data-act="recordPayment"]'); await page.waitForSelector('.modal');
+    await page.click('.modal button[type=submit]'); await page.waitForTimeout(300);
+    check(await page.isVisible('.celebrate'), 'recording a payment shows a “Paid” celebration');
+  } else check(false, 'an unpaid invoice to pay');
+
   check(errors.length === 0, `no page errors ${errors.length ? JSON.stringify(errors.slice(0, 5)) : ''}`);
   await browser.close();
   console.log(failures.length ? `\n${failures.length} FAILED` : '\nAll Homebase-feature checks passed');

@@ -874,35 +874,40 @@ function barPath(x, y, w, h) {
 }
 /** rows: [{label, inc, exp}] — grouped bars, income vs expenses. */
 function incExpChart(rows) {
+  const allRows = rows;
+  if (isPhone() && rows.length > 6) rows = rows.slice(-6); // readable bars on a phone; the table below still has every month
   const W = 640, H = 230, pl = 48, pr = 6, pt = 10, pb = 26;
-  const max = niceMax(Math.max(0, ...rows.flatMap(r => [r.inc, r.exp])));
+  const max = niceMax(Math.max(0, ...rows.flatMap(r => [r.inc, r.exp, r.proj || 0])));
   const ih = H - pt - pb, cw = (W - pl - pr) / rows.length;
-  const bw = Math.max(4, Math.min(26, (cw - 14) / 2));
+  const bw = Math.max(5, Math.min(30, (cw - 10) / 2));
   const y = v => pt + ih - (v / max) * ih;
-  let g = '';
+  let g = `<defs><linearGradient id="gInc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5aa9ff"/><stop offset="1" stop-color="#1e6bff"/></linearGradient>
+    <linearGradient id="gExp" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc04d"/><stop offset="1" stop-color="#ff8a00"/></linearGradient></defs>`;
   for (let i = 0; i <= 4; i++) {
     const v = max * i / 4, yy = y(v);
     g += `<line class="gridline" x1="${pl}" x2="${W - pr}" y1="${yy}" y2="${yy}"/><text class="axis-label" x="${pl - 8}" y="${yy + 4}" text-anchor="end">${moneyShort(v)}</text>`;
   }
   rows.forEach((r, i) => {
     const cx = pl + i * cw + cw / 2, x0 = cx - bw - 1;
-    g += `<path d="${barPath(x0, y(r.inc), bw, ih + pt - y(r.inc))}" fill="var(--series-1)"/>`;
-    g += `<path d="${barPath(x0 + bw + 2, y(r.exp), bw, ih + pt - y(r.exp))}" fill="var(--series-2)"/>`;
+    if (r.proj > r.inc) g += `<path d="${barPath(x0, y(Math.min(max, r.proj)), bw, ih + pt - y(Math.min(max, r.proj)))}" fill="url(#gInc)" opacity=".28" stroke="#5aa9ff" stroke-dasharray="3 3" stroke-opacity=".7"/>`;
+    g += `<path d="${barPath(x0, y(r.inc), bw, ih + pt - y(r.inc))}" fill="url(#gInc)"/>`;
+    g += `<path d="${barPath(x0 + bw + 2, y(r.exp), bw, ih + pt - y(r.exp))}" fill="url(#gExp)"/>`;
     if (rows.length <= 12 || i % 2 === 0) g += `<text class="axis-label" x="${cx}" y="${H - 8}" text-anchor="middle">${esc(r.label)}</text>`;
-    const tip = `<b>${esc(r.label)}</b><br>Income ${money(r.inc)}<br>Expenses ${money(r.exp)}<br>Net ${money(r.inc - r.exp)}`;
+    const tip = `<b>${esc(r.label)}</b><br>Income ${money(r.inc)}${r.proj > r.inc ? `<br>Expected by month end ${money(r.proj)}` : ''}<br>Expenses ${money(r.exp)}<br>Net ${money(r.inc - r.exp)}`;
     g += `<rect x="${pl + i * cw}" y="${pt}" width="${cw}" height="${ih}" fill="transparent" data-tip="${esc(tip)}"/>`;
   });
   const table = `<details class="small" style="margin-top:8px"><summary class="muted">Show as table</summary><div class="table-wrap"><table>
     <thead><tr><th>Month</th><th class="num">Income</th><th class="num">Expenses</th><th class="num">Net</th></tr></thead>
-    <tbody>${rows.map(r => `<tr><td>${esc(r.label)}</td><td class="num">${money(r.inc)}</td><td class="num">${money(r.exp)}</td><td class="num">${money(r.inc - r.exp)}</td></tr>`).join('')}</tbody></table></div></details>`;
-  return `<div class="legend"><span><i style="background:var(--series-1)"></i>Income</span><span><i style="background:var(--series-2)"></i>Expenses</span></div>
+    <tbody>${allRows.map(r => `<tr><td>${esc(r.label)}</td><td class="num">${money(r.inc)}</td><td class="num">${money(r.exp)}</td><td class="num">${money(r.inc - r.exp)}</td></tr>`).join('')}</tbody></table></div></details>`;
+  return `<div class="legend"><span><i style="background:var(--series-1)"></i>Income</span>${rows.some(r => r.proj > r.inc) ? '<span><i class="lg-proj"></i>Expected this month</span>' : ''}<span><i style="background:var(--series-2)"></i>Expenses</span></div>
     <div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Income and expenses by month">${g}</svg></div>${table}`;
 }
 function monthlyRows(months) {
   const inc = {}, exp = {};
   for (const e of incomeEntries()) inc[e.date.slice(0, 7)] = (inc[e.date.slice(0, 7)] || 0) + e.amount;
   for (const e of db.expenses) exp[e.date.slice(0, 7)] = (exp[e.date.slice(0, 7)] || 0) + (+e.amount || 0);
-  return months.map(m => ({ label: fmtMonth(m), inc: round2(inc[m] || 0), exp: round2(exp[m] || 0) }));
+  const cur = today().slice(0, 7), proj = months.includes(cur) ? round2((inc[cur] || 0) + monthToCome().toCome) : 0;
+  return months.map(m => ({ label: fmtMonth(m), inc: round2(inc[m] || 0), exp: round2(exp[m] || 0), proj: m === cur ? proj : 0 }));
 }
 function hbars(rows, total) {
   if (!rows.length) return '<p class="empty small">Nothing to show for this period.</p>';
@@ -942,10 +947,38 @@ const BOTTOM_NAV = [['dashboard', 'Home', 'home'], ['schedule', 'Schedule', 'cal
 const state = { calMonth: today().slice(0, 7), calDay: today(), calView: 'month', calTeam: '', filters: {}, loaded: false };
 const filt = (view, key, def) => (state.filters[view] ||= {})[key] ?? def;
 
+/** "O.Y Home Service" → "OY"; "Yonan Window Cleaning" → "YW". */
+function bizInitials() {
+  const n = String(db.settings.businessName || '').trim(); if (!n) return 'B';
+  const w = n.split(/\s+/), a = w[0].replace(/[^\p{L}\p{N}]/gu, '');
+  return (a.length >= 2 && a.length <= 3 && /[.&]/.test(w[0]) ? a : w.slice(0, 2).map(x => x.replace(/[^\p{L}\p{N}]/gu, '')[0] || '').join('')).toUpperCase().slice(0, 3) || 'B';
+}
+/** Your brand colour (Settings → Business) tints the home card, documents and the app icon. */
+let brandKey = '';
+function applyBrand() {
+  const s = db.settings, col = /^#[0-9a-f]{6}$/i.test(s.brandColor || '') ? s.brandColor : '#1e6bff';
+  const key = [col, s.logo ? s.logo.length : 0, s.businessName].join('|'); if (key === brandKey) return; brandKey = key;
+  document.documentElement.style.setProperty('--brand', col);
+  // home-screen icon and tab icon: your logo, or your initials on your colour
+  const cv = document.createElement('canvas'); cv.width = cv.height = 180; const ctx = cv.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 180, 180); g.addColorStop(0, shade(col, 28)); g.addColorStop(1, shade(col, -22));
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 180, 180);
+  const finish = () => { try { const url = cv.toDataURL('image/png');
+    for (const rel of ['apple-touch-icon', 'icon']) { let l = document.querySelector(`link[rel="${rel}"]`); if (!l) { l = document.createElement('link'); l.rel = rel; document.head.append(l); } l.href = url; l.removeAttribute('type'); }
+    } catch { /* ignore */ } };
+  if (s.logo) { const im = new Image(); im.onload = () => { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 180, 180); const r = Math.min(150 / im.width, 150 / im.height); ctx.drawImage(im, 90 - im.width * r / 2, 90 - im.height * r / 2, im.width * r, im.height * r); finish(); }; im.onerror = finish; im.src = s.logo; }
+  else { ctx.fillStyle = '#fff'; ctx.font = '800 76px -apple-system, "SF Pro Display", Inter, Roboto, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(bizInitials(), 90, 96); finish(); }
+}
+/** Lighten (+) or darken (−) a #rrggbb colour by a percentage. */
+function shade(hex, pct) {
+  const n = parseInt(hex.slice(1), 16), f = c => Math.max(0, Math.min(255, Math.round(c + (pct > 0 ? (255 - c) : c) * pct / 100)));
+  return '#' + [n >> 16, (n >> 8) & 255, n & 255].map(f).map(c => c.toString(16).padStart(2, '0')).join('');
+}
 function renderChrome() {
   const s = db.settings;
   $$('.js-bizname').forEach(el => el.textContent = s.businessName || 'Business Hub');
-  $$('.js-logo').forEach(el => el.innerHTML = s.logo ? `<img src="${s.logo}" alt="">` : esc((s.businessName || 'B')[0].toUpperCase()));
+  $$('.js-logo').forEach(el => el.innerHTML = s.logo ? `<img src="${s.logo}" alt="">` : esc(bizInitials()));
+  applyBrand();
   let cur = (location.hash.split('/')[1] || 'dashboard');
   if (cur === 'signed') cur = 'plans';
   if (cur === 'statement') cur = 'customers';
@@ -992,6 +1025,41 @@ function render() {
   document.title = [id ? '' : pageLabel, db.settings.businessName || 'Business Hub'].filter(Boolean).join(' · ');
 }
 const isPhone = () => matchMedia('(max-width: 760px)').matches;
+/* a light buzz on the actions you do all day (Android) */
+const HAPTIC_ACTS = new Set(['jobStatus', 'clockIn', 'clockOut', 'myClock', 'onMyWay', 'toggleTask', 'calView', 'calMove', 'newJob', 'newQuote', 'newInvoice', 'newExpense']);
+/* ---------- celebrations ---------- */
+const monthIncome = () => { const [m0, m1] = periodRange('this_month'); return sum(incomeEntries().filter(x => inRange(x.date, m0, m1)), x => x.amount); };
+/** A banner (and confetti, unless the phone asks for less motion) when an invoice is paid or the monthly goal is reached. */
+function celebratePay(inv, amount, incBefore) {
+  if (!(amount > 0)) return;
+  const goal = +db.settings.monthlyGoal || 0, after = monthIncome();
+  const hitGoal = goal && incBefore < goal && after >= goal, full = balance(inv) <= 0;
+  haptic([18, 60, 28]);
+  celebrate(hitGoal ? '🏆' : full ? '🎉' : '💰', hitGoal ? `Goal reached: ${money(after)} this month!` : `${full ? 'Paid' : 'Payment'} ${money(amount)}`,
+    hitGoal ? `You beat your ${money(goal)} goal` : `${custName(inv.customerId)} · ${inv.number}${full ? '' : ` · ${money(balance(inv))} left`}`, full || hitGoal);
+}
+function celebrate(emoji, title, sub, confetti = true) {
+  $('.celebrate')?.remove(); $('.toast')?.remove();
+  const el = document.createElement('div'); el.className = 'celebrate'; el.setAttribute('role', 'status');
+  el.innerHTML = `<span class="cb-emoji">${emoji}</span><div><b>${esc(title)}</b><span>${esc(sub || '')}</span></div>`;
+  document.body.append(el);
+  setTimeout(() => el.classList.add('out'), 3200); setTimeout(() => el.remove(), 3600);
+  if (confetti && !matchMedia('(prefers-reduced-motion: reduce)').matches) confettiBurst();
+}
+function confettiBurst() {
+  const cv = document.createElement('canvas'), dpr = Math.min(2, devicePixelRatio || 1);
+  cv.className = 'confetti'; cv.width = innerWidth * dpr; cv.height = innerHeight * dpr; document.body.append(cv);
+  const ctx = cv.getContext('2d'), cols = ['#3b8cff', '#34c759', '#ffcc00', '#ff2d55', '#bf5af2', '#ff9f0a'];
+  const ps = Array.from({ length: 90 }, () => ({ x: innerWidth / 2 + (Math.random() - .5) * 80, y: innerHeight * .28, vx: (Math.random() - .5) * 13, vy: -Math.random() * 11 - 4,
+    r: Math.random() * Math.PI, vr: (Math.random() - .5) * .4, w: 5 + Math.random() * 5, h: 8 + Math.random() * 6, c: cols[Math.floor(Math.random() * cols.length)] }));
+  const t0 = performance.now();
+  (function frame(t) {
+    const k = (t - t0) / 1000; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, innerWidth, innerHeight);
+    for (const p of ps) { p.vy += .35; p.vx *= .99; p.x += p.vx; p.y += p.vy; p.r += p.vr;
+      ctx.save(); ctx.globalAlpha = Math.max(0, 1 - k / 2.4); ctx.translate(p.x, p.y); ctx.rotate(p.r); ctx.fillStyle = p.c; ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h * Math.abs(Math.cos(p.r * 2))); ctx.restore(); }
+    if (k < 2.4) requestAnimationFrame(frame); else cv.remove();
+  })(t0);
+}
 /** Swipe-left actions on a list row (phones), like iOS Mail. acts: [[action, label, colour, extra data]] */
 const swipeAttr = (id, acts) => `data-swipe="${esc(JSON.stringify(acts))}" data-sid="${id}"`;
 (() => {
@@ -1650,9 +1718,7 @@ VIEWS.dashboard = () => {
   const overdue = open.filter(i => invStatus(i) === 'overdue');
   const ar = sum(open, balance);
   // month-end projection: collected so far + what this month's jobs will still bring in
-  const monthJobs = db.jobs.filter(j => j.date && inRange(j.date, m0, m1) && j.status !== 'cancelled' && !j.noInvoice);
-  const stillDue = j => { const iv = j.invoiceId && byId('invoices', j.invoiceId); return iv ? (isOpenInv(iv) ? balance(iv) : 0) : jobValue(j); };
-  const toCome = round2(sum(monthJobs, stillDue)), toComeN = monthJobs.filter(j => stillDue(j) > 0).length;
+  const { toCome, toComeN } = monthToCome();
   const projected = round2(inc + toCome);
   const upcoming = db.jobs.filter(j => ['scheduled', 'in_progress'].includes(j.status) && inRange(j.date, t, addDays(t, 7)))
     .sort((a, b) => (a.date + (a.start || '')).localeCompare(b.date + (b.start || '')));
@@ -1744,6 +1810,7 @@ VIEWS.dashboard = () => {
   return head(`${greet}${s.ownerName ? ', ' + esc(firstName(s.ownerName)) : ''}`,
     `<div class="row hide-sm">${btn('Job', 'newJob', '', '', 'plus')}${btn('Quote', 'newQuote', '', '', 'plus')}${btn('Invoice', 'newInvoice', 'btn-primary', '', 'plus')}</div>`,
     `${new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}${todayCount ? ` · ${plural(todayCount, 'job')} today` : ''}`) + welcome + `
+  ${nextUpCard()}
   ${hasData ? (() => {
     const endLbl = new Date(m1 + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
     const pDelta = incLast ? Math.round((projected - incLast) / incLast * 100) : null;
@@ -1751,7 +1818,7 @@ VIEWS.dashboard = () => {
     const barPct = goal ? Math.min(100, projected ? inc / goal * 100 : 0) : (projected ? inc / projected * 100 : 0);
     return `<a class="hero-card" href="#/reports">
     <div class="hero-top"><span>This month</span>${pDelta === null ? '' : `<span class="hero-chip">${pDelta >= 0 ? '▲' : '▼'} ${Math.abs(pDelta)}% vs last month</span>`}</div>
-    <div class="hero-amt">${money(projected)}</div>
+    <div class="hero-mid"><div class="hero-amt">${money(projected)}</div>${weekSpark()}</div>
     <div class="hero-cap">expected by ${endLbl}${goal ? ` · on track for ${pGoal}% of your ${money(goal)} goal` : ''}</div>
     <div class="hero-bar" title="Collected so far"><i style="width:${Math.max(0, Math.min(100, barPct)).toFixed(1)}%"></i>${goal && projected > inc ? `<i class="hero-bar-next" style="width:${Math.min(100 - Math.min(100, barPct), toCome / goal * 100).toFixed(1)}%"></i>` : !goal && toCome ? `<i class="hero-bar-next" style="width:${(100 - barPct).toFixed(1)}%"></i>` : ''}</div>
     <div class="hero-row"><div><b>${money(inc)}</b><span>Collected</span></div><div><b>${money(toCome)}</b><span>${toComeN ? `${toComeN} job${toComeN === 1 ? '' : 's'} to come` : 'Still to come'}</span></div><div><b>${money(ar)}</b><span>Owed to you</span></div></div>
@@ -1798,6 +1865,43 @@ VIEWS.dashboard = () => {
     </div>
   </div>`;
 };
+/** What this month's jobs will still bring in: unpaid invoice balances plus the price of jobs not invoiced yet. */
+function monthToCome() {
+  const [m0, m1] = periodRange('this_month');
+  const monthJobs = db.jobs.filter(j => j.date && inRange(j.date, m0, m1) && j.status !== 'cancelled' && !j.noInvoice);
+  const stillDue = j => { const iv = j.invoiceId && byId('invoices', j.invoiceId); return iv ? (isOpenInv(iv) ? balance(iv) : 0) : jobValue(j); };
+  return { toCome: round2(sum(monthJobs, stillDue)), toComeN: monthJobs.filter(j => stillDue(j) > 0).length };
+}
+/** The next job today (or the one you're on), with directions and the next step one tap away. */
+function nextUpCard() {
+  const t = today(), now = new Date(), nowM = now.getHours() * 60 + now.getMinutes();
+  const mine = j => !me() || !j.assignedTo || db.team.length < 2 || (j.assignedTo || '').trim() === me().name;
+  const todays = db.jobs.filter(j => j.date === t && ['scheduled', 'in_progress'].includes(j.status) && mine(j))
+    .sort((a, b) => (a.status === 'in_progress' ? -1 : 0) - (b.status === 'in_progress' ? -1 : 0) || (a.start || '99').localeCompare(b.start || '99'));
+  const j = todays[0]; if (!j) return '';
+  const c = cust(j.customerId), addr = j.address || c?.address || '';
+  const [h, m] = (j.start || '').split(':').map(Number), sm = j.start ? h * 60 + (m || 0) : null;
+  const when = j.status === 'in_progress' ? 'Happening now' : sm === null ? 'Today' : sm - nowM > 0 ? (sm - nowM < 60 ? `In ${sm - nowM} min` : `In ${Math.floor((sm - nowM) / 60)} h ${(sm - nowM) % 60 ? ((sm - nowM) % 60) + ' min' : ''}`.trim()) : sm - nowM > -30 ? 'Starting now' : `${-(sm - nowM) >= 60 ? Math.floor(-(sm - nowM) / 60) + ' h ' : ''}${-(sm - nowM) % 60} min late`;
+  const late = sm !== null && j.status === 'scheduled' && sm - nowM <= -30;
+  return `<div class="card next-up${j.status === 'in_progress' ? ' is-live' : ''}${late ? ' is-late' : ''}">
+    <div class="nu-top"><span class="nu-when">${j.status === 'in_progress' ? '<i class="nu-pulse"></i>' : icon('clock')}${when}</span><span class="nu-label">Next up${todays.length > 1 ? ` · ${todays.length - 1} more today` : ''}</span></div>
+    <a class="nu-main" href="#/jobs/${j.id}">${c ? av(c.name) : ''}<div class="grow"><b>${esc(j.title)}</b><span>${esc(c?.name || '')}${j.start ? ` · ${fmtTime(j.start)}` : ''}</span>${addr ? `<span class="nu-addr">${esc(addr)}</span>` : ''}</div><b class="num">${money(jobValue(j))}</b></a>
+    <div class="nu-acts">
+      ${addr ? `<a class="btn btn-sm" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(addr)}">${icon('map')}Directions</a>` : ''}
+      ${j.status === 'scheduled' && c?.phone ? btn(j.onWayAt ? 'On my way ✓' : 'On my way', 'onMyWay', 'btn-sm', `data-id="${j.id}"`, 'truck') : ''}
+      ${j.status === 'scheduled' ? btn('Start', 'jobStatus', 'btn-sm btn-primary', `data-id="${j.id}" data-s="in_progress"`, 'clock') : btn('Complete', 'jobStatus', 'btn-sm btn-primary', `data-id="${j.id}" data-s="completed"`, 'check')}
+    </div></div>`;
+}
+/** Money collected per week over the last 8 weeks, as a small line on the home card. */
+function weekSpark() {
+  const t = today(), wk = Array.from({ length: 8 }, (_, i) => addDays(t, -7 * (7 - i) - 6)), vals = wk.map(() => 0);
+  const start = wk[0];
+  for (const e of incomeEntries()) { if (e.date < start || e.date > t) continue; const i = Math.min(7, Math.floor(daysBetween(start, e.date) / 7)); vals[i] += e.amount; }
+  if (vals.every(v => !v)) return '';
+  const W = 120, H = 34, mx = Math.max(...vals) || 1, pts = vals.map((v, i) => [i * W / 7, H - 3 - v / mx * (H - 8)]);
+  const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+  return `<svg class="hero-spark" viewBox="-2 -2 ${W + 4} ${H + 4}" aria-label="Money collected per week, last 8 weeks"><path d="${d} L${W} ${H} L0 ${H} Z" fill="rgba(255,255,255,.14)"/><path d="${d}" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${pts[7][0]}" cy="${pts[7][1]}" r="3.2" fill="#fff"/></svg>`;
+}
 /* Dashboard sections fold away: the header shows a one-line summary; tap to open. Your choices are remembered. */
 const dashOpen = (() => { try { return JSON.parse(localStorage.getItem('bizhub.dash') || '{}'); } catch { return {}; } })();
 function dsec(id, ic, tint, title, summary, body, { open = false, n = 0 } = {}) {
@@ -1833,11 +1937,12 @@ const quickTaskForm = (custId = '') => `<form class="quick-task" data-customer="
 
 function jobListItem(j) {
   const d = j.date ? parseD(j.date) : null;
-  return `<a class="list-item" href="#/jobs/${j.id}" style="color:inherit" ${['scheduled', 'in_progress'].includes(j.status) ? swipeAttr(j.id, [['editJob', 'Edit', '#8e8e93'], ['jobStatus', 'Done', '#34c759', { s: 'completed' }]]) : ''}>
+  const mc = j.assignedTo ? memberColor(j.assignedTo) : '';
+  return `<a class="list-item job-row${j.status === 'completed' ? ' is-done' : ''}" href="#/jobs/${j.id}" style="color:inherit;${mc ? `--mc:${mc}` : ''}" ${['scheduled', 'in_progress'].includes(j.status) ? swipeAttr(j.id, [['editJob', 'Edit', '#8e8e93'], ['jobStatus', 'Done', '#34c759', { s: 'completed' }]]) : ''}>
     <div class="date-chip">${d ? `<span>${d.toLocaleDateString(undefined, { month: 'short' })}</span><b>${d.getDate()}</b>` : '<span>No</span><b style="font-size:.7rem">date</b>'}</div>
     <div class="grow"><div class="title">${esc(j.title)}</div>
-    <div class="muted small">${esc(custName(j.customerId))}${j.start ? ' · ' + fmtTime(j.start) : ''}${j.assignedTo ? ' · ' + esc(j.assignedTo) : ''}</div></div>
-    ${badge(j.status)}</a>`;
+    <div class="muted small">${esc(custName(j.customerId))}${j.start ? ' · ' + fmtTime(j.start) : ''}${j.assignedTo ? ` · <span class="who">${esc(j.assignedTo)}</span>` : ''}</div></div>
+    <div class="right job-right">${jobValue(j) ? `<div class="num">${money(jobValue(j))}</div>` : ''}${badge(j.status)}</div></a>`;
 }
 
 /* ---------- Schedule ---------- */
@@ -1909,20 +2014,57 @@ async function optimizeRoute(day) {
     refresh(); m.close(); toast('Times updated in driving order');
   });
 }
-function dayPanel(day, jobs) {
+function dayPanel(day, jobs, compact = false) {
   const route = routeUrl(jobs);
   return `<div class="card"><div class="card-head"><h2>${fmtDateShort(day)}</h2><div class="row">
       ${route ? `<a class="btn btn-sm" target="_blank" rel="noopener" href="${route}">${icon('route')}Route</a>` : ''}
       ${jobs.filter(j => j.status !== 'cancelled' && (j.address || cust(j.customerId)?.address)).length > 2 ? btn('Best order', 'optimizeRoute', 'btn-sm', `data-date="${day}"`, 'route') : ''}
       ${db.team.some(m => m.phone && m.id !== db.settings.meId) && jobs.some(j => j.assignedTo && j.status === 'scheduled') ? btn('Text crew', 'crewSchedules', 'btn-sm', `data-date="${day}"`, 'sms') : ''}
       ${btn('Add job', 'newJob', 'btn-sm', `data-date="${day}"`, 'plus')}</div></div>
-    ${jobs.length ? jobs.map(j => `<a class="agenda-item ${j.status}" href="#/jobs/${j.id}">
+    ${compact ? '' : jobs.length ? jobs.map(j => `<a class="agenda-item ${j.status}" href="#/jobs/${j.id}">
         <div class="agenda-time" style="${tcolor(j)}">${j.start ? fmtTime(j.start) : 'Any time'}${j.end ? `<span>${fmtTime(j.end)}</span>` : ''}</div>
         <div class="grow"><div class="title">${esc(j.title)} ${badge(j.status)}</div>
         <div class="muted small">${esc(custName(j.customerId))}${j.address ? ' · ' + esc(j.address) : ''}${j.assignedTo ? ' · ' + esc(j.assignedTo) : ''}</div></div>
         <div class="num">${money(jobValue(j))}</div></a>`).join('')
       : empty('calendar', 'Nothing scheduled.')}
     ${jobs.length ? `<div class="muted small" style="margin-top:8px">${jobs.length} job${jobs.length === 1 ? '' : 's'} · ${money(sum(jobs.filter(j => j.status !== 'cancelled'), jobValue))}</div>` : ''}</div>`;
+}
+/** A short buzz on phones that support it (Android). iPhones don't let websites vibrate, so it does nothing there. */
+const haptic = (ms = 12) => { try { if (matchMedia('(pointer: coarse)').matches) navigator.vibrate?.(ms); } catch { /* not supported */ } };
+/** The week around a day, as a strip of dates you tap (or swipe the timeline) to move between days. */
+function weekStrip(day, byDate) {
+  const ws = addDays(day, -parseD(day).getDay()), t = today();
+  return `<div class="wstrip">${Array.from({ length: 7 }, (_, i) => {
+    const d = addDays(ws, i), n = (byDate[d] || []).filter(j => j.status !== 'cancelled').length;
+    return `<div class="wstrip-d${d === day ? ' sel' : ''}${d === t ? ' today' : ''}" data-day="${d}" role="button" aria-label="${fmtDateShort(d)}">
+      <span>${parseD(d).toLocaleDateString(undefined, { weekday: 'narrow' })}</span><b>${+d.slice(8)}</b><i>${n ? '•'.repeat(Math.min(n, 3)) : ''}</i></div>`;
+  }).join('')}</div>`;
+}
+/** One day as a timeline: each job is a block from its start to end time, coloured by who's doing it; a red line marks now. */
+function dayTimeline(day, jobs) {
+  const live = jobs.filter(j => j.status !== 'cancelled'), timed = live.filter(j => j.start), anytime = live.filter(j => !j.start);
+  const mins = s => { const [h, m] = String(s).split(':').map(Number); return h * 60 + (m || 0); };
+  const endOf = j => j.end ? Math.max(mins(j.end), mins(j.start) + 30) : mins(j.start) + 90;
+  // show the working day: from an hour before the first job (8 AM if earlier is empty) to 6 PM or the last job
+  let h0 = timed.length ? Math.min(8, Math.max(5, Math.floor(Math.min(...timed.map(j => mins(j.start))) / 60) - 1)) : 8, h1 = 18;
+  if (day === today()) h0 = Math.min(h0, Math.max(5, new Date().getHours() - 1));
+  for (const j of timed) { h0 = Math.min(h0, Math.floor(mins(j.start) / 60)); h1 = Math.max(h1, Math.ceil(endOf(j) / 60)); }
+  const PX = 58, top = m => (m - h0 * 60) / 60 * PX;
+  // side-by-side columns when jobs overlap
+  const sorted = [...timed].sort((a, b) => mins(a.start) - mins(b.start)), cols = [];
+  for (const j of sorted) { let c = cols.findIndex(endM => endM <= mins(j.start)); if (c < 0) { c = cols.length; cols.push(0); } cols[c] = endOf(j); j._col = c; }
+  const nCols = Math.max(1, cols.length);
+  const now = new Date(), nowM = now.getHours() * 60 + now.getMinutes();
+  const hours = Array.from({ length: h1 - h0 + 1 }, (_, i) => h0 + i);
+  return `${anytime.length ? `<div class="tl-any"><span>Any time</span>${anytime.map(j => `<a class="tl-chip" href="#/jobs/${j.id}" style="--mc:${memberColor(j.assignedTo) || 'var(--primary)'}">${esc(j.title)} · ${esc(custName(j.customerId))}</a>`).join('')}</div>` : ''}
+  <div class="tl" style="height:${(h1 - h0) * PX + 8}px">
+    ${hours.map(h => `<div class="tl-h" style="top:${top(h * 60)}px"><span>${fmtTime(pad(h % 24) + ':00').replace(':00', '')}</span></div>`).join('')}
+    ${timed.map(j => { const mc = memberColor(j.assignedTo) || 'var(--primary)', hgt = Math.max(34, top(endOf(j)) - top(mins(j.start)) - 3);
+      return `<a class="tl-job ${j.status}" href="#/jobs/${j.id}" style="--mc:${mc};top:${top(mins(j.start)) + 1}px;height:${hgt}px;left:calc(54px + (100% - 58px) * ${j._col / nCols});width:calc((100% - 58px) / ${nCols} - 4px)">
+        <b>${esc(j.title)}</b><span>${fmtTime(j.start)}${j.end ? '–' + fmtTime(j.end) : ''} · ${esc(custName(j.customerId))}</span>${hgt > 60 && j.assignedTo ? `<span class="tl-who">${esc(j.assignedTo)} · ${money(jobValue(j))}</span>` : ''}</a>`; }).join('')}
+    ${day === today() && nowM >= h0 * 60 && nowM <= h1 * 60 ? `<div class="tl-now" style="top:${top(nowM)}px"></div>` : ''}
+    ${!live.length ? `<div class="tl-empty">${icon('calendar')}<b>Nothing booked</b><button class="btn btn-sm btn-primary" data-act="newJob" data-date="${day}">${icon('plus')}Schedule a job</button></div>` : ''}
+  </div>`;
 }
 const tcolor = j => { const c = j.status === 'scheduled' && memberColor(j.assignedTo); return c ? `border-left-color:${c}` : ''; };
 const evLabel = j => `${j.start ? fmtTime(j.start).replace(':00', '').replace(' ', '').toLowerCase() + ' ' : ''}${esc(j.title)}`;
@@ -1947,7 +2089,9 @@ VIEWS.schedule = () => {
       cells += `<div class="day ${d.slice(0, 7) !== ym ? 'other' : ''} ${d === t ? 'today' : ''} ${d === state.calDay ? 'selected' : ''}" data-day="${d}">
         <div class="dnum">${+d.slice(8)}</div>
         ${js.slice(0, 3).map(j => `<a class="ev ${j.status}" style="${tcolor(j)}" href="#/jobs/${j.id}" draggable="true" data-drag-job="${j.id}" title="${esc(j.title)} · ${esc(custName(j.customerId))}">${evLabel(j)}</a>`).join('')}
-        ${js.length > 3 ? `<div class="muted small more">+${js.length - 3} more</div>` : ''}</div>`;
+        ${js.length > 3 ? `<div class="muted small more">+${js.length - 3} more</div>` : ''}
+        ${js.length ? (() => { const live = js.filter(j => j.status !== 'cancelled'), v = sum(live, jobValue);
+          return `<div class="dsum"><b>${live.length}</b>${v ? `<span>${moneyShort(v)}</span>` : ''}<i>${live.slice(0, 4).map(j => `<em style="background:${memberColor(j.assignedTo) || 'var(--primary)'}"></em>`).join('')}</i></div>`; })() : ''}</div>`;
     }
     body = `<div class="cal">${cells}</div>`;
   } else if (view === 'week') {
@@ -1965,8 +2109,8 @@ VIEWS.schedule = () => {
     }).join('')}</div>
     <p class="muted small hide-sm" style="margin:8px 0 0">Tip: drag a job to another day to reschedule it.</p>`;
   } else {
-    title = parseD(state.calDay).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
-    body = '';
+    title = parseD(state.calDay).toLocaleDateString(undefined, isPhone() ? { weekday: 'short', month: 'short', day: 'numeric' } : { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+    body = weekStrip(state.calDay, byDate) + dayTimeline(state.calDay, byDate[state.calDay] || []);
   }
   const unscheduled = jobs.filter(j => !j.date && !['completed', 'cancelled'].includes(j.status));
   return head('Schedule', btn('New job', 'newJob', 'btn-primary', `data-date="${state.calDay}"`, 'plus')) + `
@@ -1982,7 +2126,7 @@ VIEWS.schedule = () => {
     </div>
     ${body}
   </div>
-  <div style="margin-top:16px">${dayPanel(state.calDay, byDate[state.calDay] || [])}</div>
+  <div style="margin-top:16px">${dayPanel(state.calDay, byDate[state.calDay] || [], view === 'day')}</div>
   ${unscheduled.length ? `<div class="card" style="margin-top:16px"><h2 style="margin-bottom:8px">Not scheduled yet</h2>
     <p class="muted small" style="margin:0 0 6px">Drag onto the calendar or open a job to give it a date.</p>
     ${unscheduled.map(j => `<div draggable="true" data-drag-job="${j.id}">${jobListItem(j)}</div>`).join('')}</div>` : ''}`;
@@ -2048,10 +2192,28 @@ function jobDetail(id) {
     j.status === 'completed' && `<a class="btn btn-sm" href="${smsHref(c.phone, fillTemplate('tplReview', vars))}">${icon('star')}Ask for a review</a>`,
   ].filter(Boolean).join('') : '';
   const photos = j.photos || [];
+  const ivBal = inv ? balance(inv) : 0;
+  const nextStep = {
+    scheduled: btn('Start job', 'jobStatus', 'btn-primary jh-go', `data-id="${j.id}" data-s="in_progress"`, 'clock') + `<button type="button" class="link-btn jh-alt" data-act="jobStatus" data-id="${j.id}" data-s="completed">Mark complete without starting</button>`,
+    in_progress: btn('Complete job', 'jobStatus', 'btn-primary jh-go is-green', `data-id="${j.id}" data-s="completed"`, 'check'),
+    completed: inv ? (ivBal > 0 ? `<a class="btn btn-primary jh-go" href="#/invoices/${inv.id}">${icon('invoice')}View invoice · ${money(ivBal)} due</a>` : `<a class="btn jh-go jh-paid" href="#/invoices/${inv.id}">${icon('check')}Paid in full</a>`)
+      : j.noInvoice ? '' : btn('Create invoice', 'jobToInvoice', 'btn-primary jh-go', `data-id="${j.id}"`, 'invoice'),
+    cancelled: btn('Restore job', 'jobStatus', 'jh-go', `data-id="${j.id}" data-s="scheduled"`, 'calendar'),
+  }[j.status] || '';
+  const cover = photos[photos.length - 1];
+  const hero = `<div class="card job-hero show-sm${cover ? ' has-photo' : ''}">${cover ? `<img class="jh-cover" alt="" ${imgAttr(cover)}>` : ''}
+    <div class="jh-top">${c ? av(c.name) : ''}<div class="grow"><div class="jh-name">${c ? esc(c.name) : 'No customer'}</div>
+      <div class="jh-when">${j.date ? fmtDateShort(j.date) : 'Not scheduled'}${j.start ? ` · ${fmtTime(j.start)}${j.end ? '–' + fmtTime(j.end) : ''}` : ''}</div></div>${badge(j.status)}</div>
+    ${addr ? `<div class="jh-addr">${icon('map')}<span>${esc(addr)}</span></div>` : ''}
+    <div class="jh-meta"><div><span>Job total</span><b>${money(revenue)}</b></div>${j.assignedTo ? `<div><span>Crew</span><b><i class="dot" style="background:${memberColor(j.assignedTo) || 'var(--primary)'}"></i>${esc(j.assignedTo)}</b></div>` : ''}${j.startedAt ? `<div><span>Time on job</span><b>${fmtHours(worked)}</b></div>` : ''}</div>
+    ${nextStep ? `<div class="jh-next">${nextStep}</div>` : ''}
+    ${c ? `<div class="row contact-row">${contactBtns(c)}</div>` : ''}
+  </div>`;
   const margin = revenue - tax > 0 ? Math.round(profit / (revenue - tax) * 100) : null;
   return head(`${esc(j.title)} ${badge(j.status)}`, statusBtns +
     (inv ? `<a class="btn" href="#/invoices/${inv.id}">${icon('invoice')}View invoice</a>` : btn('Create invoice', 'jobToInvoice', j.status === 'completed' ? 'btn-primary' : '', `data-id="${j.id}"`, 'invoice')) +
     jobMenu, `<a class="crumb" href="#/jobs">← All jobs</a>${series ? `<span class="crumb"> · </span><a href="#/plans">${icon('repeat').replace('<svg', '<svg style="width:13px;height:13px;vertical-align:-2px"')} ${ruleLabel(series.rule)}</a>` : ''}`) + `
+  ${hero}
   <div class="grid grid-2">
     <div class="card"><h2 style="margin-bottom:10px">Details</h2>
       <div class="stack info-list" style="gap:8px">
@@ -2066,7 +2228,7 @@ function jobDetail(id) {
         ${j.notes ? `<div><div class="muted small">Notes</div><div style="white-space:pre-wrap">${esc(j.notes)}</div></div>` : ''}
         ${c?.notes ? `<div><div class="muted small">Customer notes</div><div style="white-space:pre-wrap">${esc(c.notes)}</div></div>` : ''}
       </div>
-      ${c ? `<div class="row" style="margin-top:14px">${contactBtns(c)}</div>` : ''}
+      ${c ? `<div class="row hide-sm" style="margin-top:14px">${contactBtns(c)}</div>` : ''}
       ${msgBtns ? `<div class="muted small" style="margin:12px 0 6px">Quick texts</div><div class="row">${msgBtns}</div>` : ''}
       ${['scheduled', 'in_progress'].includes(j.status) && !(me() && openEntry(me().id)) ? `<div class="row" style="margin-top:10px">${btn('Clock in to this job', 'myClock', 'btn-sm', `data-job="${j.id}"`, 'clock')}</div>` : ''}
     </div>
@@ -3078,8 +3240,9 @@ function chargeCard(inv) {
       ${field('Reference (optional)', inp('note', '', 'placeholder="Processor receipt / transaction ID"'), 'full')}</div>
     ${!url ? '<p class="muted small">Tip: add your processor’s dashboard link in Settings → Plans &amp; payments to open it in one tap.</p>' : ''}`,
     onSubmit: (f, d) => {
+      const before = monthIncome();
       (inv.payments ||= []).push({ id: uid(), amount: round2(d.amount), date: d.date, method: card ? `Card on file (${cardLabel(card)})` : 'Credit card', note: d.note });
-      inv.sent = true; refresh(); toast(balance(inv) <= 0 ? 'Paid in full 🎉' : 'Payment recorded');
+      inv.sent = true; refresh(); celebratePay(inv, round2(d.amount), before);
     } });
 }
 
@@ -3896,8 +4059,9 @@ async function chargeWithStripe(inv, card, amount) {
       description: `Invoice ${inv.number} · ${db.settings.businessName || ''}`.trim(), invoice: inv.number, appInvoiceId: inv.id, receiptEmail: c.email || undefined,
       idempotencyKey: `${inv.id}-${(inv.payments || []).length}-${toCents(amount)}` });
     if (r.error) return { ok: false, error: r.error, code: r.code };
+    const before = monthIncome();
     (inv.payments ||= []).push({ id: uid(), amount: round2(r.amount), date: today(), method: `Card (Stripe) ${cardLabel(card)}`, note: r.id, stripePi: r.id, receiptUrl: r.receiptUrl });
-    inv.sent = true; inv.sentAt ||= today(); save();
+    inv.sent = true; inv.sentAt ||= today(); save(); setTimeout(() => celebratePay(inv, round2(r.amount), before), 400);
     return { ok: true, amount: r.amount };
   } catch (e) { return { ok: false, error: e.message }; }
 }
@@ -3963,6 +4127,7 @@ async function checkPayLink(inv, quiet) {
     const r = await payApi(`/session?id=${encodeURIComponent(inv.checkout.id)}`);
     if (r.paymentStatus !== 'paid') { if (!quiet) toast('Not paid yet'); return false; }
     if (!(inv.payments || []).some(p => p.stripePi && p.stripePi === r.paymentIntent)) {
+      const before = monthIncome(); setTimeout(() => celebratePay(inv, round2(r.amount), before), 400);
       (inv.payments ||= []).push({ id: uid(), amount: round2(r.amount), date: today(), method: 'Online (Stripe)', note: r.paymentIntent, stripePi: r.paymentIntent, receiptUrl: r.receiptUrl });
     }
     inv.checkout.paid = true;
@@ -4320,6 +4485,7 @@ function customerDetail(id) {
       menuLink('Messages', `#/messages/${id}`, 'sms'),
       menuItem('Delete customer', 'deleteCustomer', `data-id="${id}"`, 'trash', 'danger')]), '<a class="crumb" href="#/customers">← All customers</a>') + `
   <div class="grid grid-3">
+    ${(() => { const ph = jobs.flatMap(x => x.photos || []).slice(-1)[0]; return ph ? `<div class="card cust-cover"><img alt="" ${imgAttr(ph)}><div class="cc-tag">${icon('camera')}Latest job photo</div></div>` : ''; })()}
     <div class="card"><h2 style="margin-bottom:8px">Contact</h2>
       <div class="stack" style="gap:6px">${c.phone ? `<div>${esc(c.phone)}</div>` : ''}${c.email ? `<div>${esc(c.email)}</div>` : ''}${c.address ? `<div>${esc(c.address)}</div>` : ''}
       ${c.tags || c.source ? `<div>${[c.source, ...(c.tags || '').split(',')].map(x => (x || '').trim()).filter(Boolean).map(x => `<span class="badge">${esc(x)}</span>`).join(' ')}</div>` : ''}
@@ -4917,6 +5083,8 @@ VIEWS.settings = () => {
       ${field('Email', inp('email', s.email, 'type="email"'))}${field('Phone', inp('phone', s.phone, 'type="tel"'))}
       ${field('Business address', addrInput('address', s.address), 'full')}
       ${field('Website', inp('website', s.website))}${field('Tax / business number (e.g. HST #)', inp('taxNumber', s.taxNumber))}
+      ${field('Brand colour', `<div class="row" style="flex-wrap:nowrap"><input type="color" name="brandColor" value="${esc(/^#[0-9a-f]{6}$/i.test(s.brandColor || '') ? s.brandColor : '#1e6bff')}" style="width:56px;height:40px;padding:2px">
+        <span class="muted small">Used on your home card, quotes, invoices and the app icon</span></div>`, 'full')}
       <div class="field full"><label>Logo</label><div class="row">${s.logo ? `<img src="${s.logo}" alt="Logo" style="height:48px;border-radius:6px;border:1px solid var(--border)">` : ''}
         <input type="file" accept="image/*" id="logoFile" style="width:auto">${s.logo ? '<button type="button" class="btn btn-sm" id="rmLogo">Remove</button>' : ''}</div></div>
       ${field('Theme', `<select name="theme">${opts([['auto', 'Match my device'], ['light', 'Light'], ['dark', 'Dark']], s.theme)}</select>`)}
@@ -5564,9 +5732,10 @@ function paymentForm(inv) {
     ${field('Reference / note', inp('note', '', 'placeholder="e.g. cheque #, confirmation code"'))}</div>
     <p class="muted small">Balance due: ${money(bal)}</p>`,
     onSubmit: (f, d) => {
+      const before = monthIncome();
       (inv.payments ||= []).push({ id: uid(), amount: round2(d.amount), date: d.date, method: d.method, note: d.note });
       inv.sent = true; inv.sentAt ||= d.date;
-      refresh(); toast(balance(inv) <= 0 ? 'Paid in full 🎉' : 'Payment recorded');
+      refresh(); celebratePay(inv, round2(d.amount), before);
     } });
 }
 
@@ -6005,7 +6174,7 @@ function parseCSV(txt) {
 
 document.addEventListener('click', e => {
   const a = e.target.closest('[data-act]');
-  if (a && ACTIONS[a.dataset.act] && !(a.closest('.modal') && a.type === 'submit')) { e.preventDefault(); ACTIONS[a.dataset.act](a.dataset, a, e); return; }
+  if (a && ACTIONS[a.dataset.act] && !(a.closest('.modal') && a.type === 'submit')) { e.preventDefault(); if (HAPTIC_ACTS.has(a.dataset.act)) haptic(); ACTIONS[a.dataset.act](a.dataset, a, e); return; }
   const tabEl = e.target.closest('[data-tab]');
   if (tabEl) { const [v, k, val] = tabEl.dataset.tab.split(':'); (state.filters[v] ||= {})[k] = val; render(); return; }
   const ts = e.target.closest('[data-tabset]');
@@ -6128,6 +6297,12 @@ document.addEventListener('dragstart', e => {
   document.body.classList.add('is-dragging');
 });
 document.addEventListener('dragend', endDrag);
+{ let sx = 0, sy = 0, on = false;
+  document.addEventListener('touchstart', e => { on = !!e.target.closest('.tl, .wstrip'); if (on) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; } }, { passive: true });
+  document.addEventListener('touchend', e => {
+    if (!on) return; on = false; const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) { state.calDay = addDays(state.calDay, dx < 0 ? 1 : -1); state.calMonth = state.calDay.slice(0, 7); haptic(); render(); }
+  }, { passive: true }); }
 const dropTarget = e => dragging && e.target.closest?.(dragging.type === 'job' ? '[data-day]' : '[data-stage]');
 document.addEventListener('dragover', e => {
   const t = dropTarget(e); if (!t) return;
@@ -6285,7 +6460,8 @@ new MutationObserver(() => document.body.classList.toggle('modal-open', $('#moda
 if (navigator.standalone || matchMedia('(display-mode: standalone)').matches) document.documentElement.classList.add('standalone');
 try { Object.assign(state, JSON.parse(localStorage.getItem('bizhub.ui') || '{}')); } catch { /* ignore */ }
 state.calDay = today(); state.calMonth = today().slice(0, 7); state.tsWeek = '';
-window.addEventListener('pagehide', () => { try { localStorage.setItem('bizhub.ui', JSON.stringify({ calView: state.calView, calTeam: state.calTeam, filters: state.filters, mapStyle: state.mapStyle, mapView: state.mapView })); } catch { /* ignore */ } });
+if (!state.calV2) { state.calV2 = 1; if (isPhone()) state.calView = 'day'; }
+window.addEventListener('pagehide', () => { try { localStorage.setItem('bizhub.ui', JSON.stringify({ calView: state.calView, calV2: 1, calTeam: state.calTeam, filters: state.filters, mapStyle: state.mapStyle, mapView: state.mapView })); } catch { /* ignore */ } });
 load().then(d => {
   db = d; state.loaded = true;
   processRecurring();
