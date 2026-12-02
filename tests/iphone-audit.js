@@ -91,6 +91,11 @@ const findOverflow = () => {
   await go('#/dashboard'); await page.click('.bottom-nav button'); await audit('bottom nav More'); await closeModal();
   await go('#/dashboard'); await page.click('#searchBtn'); await page.fill('.search-modal input', 'ma'); await audit('search');
 
+  // a pop-up notice is a small pill, not a giant panel
+  await go('#/settings'); await page.evaluate(() => { const t = document.createElement('div'); t.className = 'toast'; t.textContent = 'Job scheduled'; document.body.appendChild(t); });
+  n++; const tb = await page.locator('.toast').last().boundingBox();
+  if (!tb || tb.height > 60 || tb.width > 300) { problems++; console.log(`✗ notice is too big: ${JSON.stringify(tb)}`); } else console.log(`✓ notice is a small pill (${Math.round(tb.width)}×${Math.round(tb.height)})`);
+
   console.log(`\n${problems} of ${n} screens have something off-screen.${errors.length ? ' Page errors: ' + JSON.stringify(errors) : ''}`);
   await browser.close();
 })();

@@ -296,11 +296,14 @@ const custByPhone = ph => { const d = digits10(ph); return d.length >= 7 ? db.cu
 const unreadCount = () => db.messages.filter(m => m.dir === 'in' && !m.read).length;
 const threadKey = m => m.customerId || 'p' + digits10(m.phone);
 function logMsg(m) { const x = { id: uid(), at: new Date().toISOString(), ...m }; db.messages.push(x); return x; }
+/* Opt-out words, English and French (Quebec customers may reply ARRÊT). */
+const OPT_OUT_RE = /^(stop|stopall|stop all|unsubscribe|cancel|end|quit|optout|opt out|revoke|arr[eê]t|arr[eê]ter|d[eé]sabonner|d[eé]sinscrire|annuler)[.!]?$/i;
+const OPT_IN_RE = /^(start|unstop|yes start|d[eé]but|reprendre|abonner)[.!]?$/i;
 /** A customer texted your business number (arrives through your server's inbox). */
 function addInboundSms(from, body, at) {
   const c = custByPhone(from), txt = String(body || '').trim();
-  if (c && /^(stop|stopall|unsubscribe|cancel|end|quit)$/i.test(txt)) c.noPromo = true;
-  if (c && /^(start|unstop)$/i.test(txt)) c.noPromo = false;
+  if (c && OPT_OUT_RE.test(txt)) c.noPromo = true;
+  if (c && OPT_IN_RE.test(txt)) c.noPromo = false;
   logMsg({ customerId: c?.id || '', phone: from, dir: 'in', body: txt, via: 'sms', read: false, at: at || new Date().toISOString() });
   if (c) c.lastContact = today();
   save();
@@ -1384,10 +1387,17 @@ window.addEventListener('online', () => syncNow());
 const AUTO_DEFAULTS = { remind: true, rate: true, quote: true, overdue: false, remindHour: 17 };
 const autoCfg = () => ({ ...AUTO_DEFAULTS, ...(db.settings.auto || {}) });
 const autoOn = () => serverHas('auto') && Object.entries(autoCfg()).some(([k, v]) => k !== 'remindHour' && v);
+/** Move a send time into daytime: before 9 AM → 9 AM, 8 PM or later → 10 AM the next morning. */
+function daytime(iso) {
+  const d = new Date(iso), h = d.getHours();
+  if (h < 9) d.setHours(9, 0, 0, 0);
+  else if (h >= 20) { d.setDate(d.getDate() + 1); d.setHours(10, 0, 0, 0); }
+  return d.toISOString();
+}
 const at = (date, hour, min = 0) => new Date(`${date}T${pad(hour)}:${pad(min)}`).toISOString();
 async function automationQueue() {
   const a = autoCfg(), t = today(), now = Date.now(), out = [];
-  const add = (id, c, body, when, kind, ref) => { if (c?.phone && Date.parse(when) > now - 60e3 && Date.parse(when) < now + 8 * 864e5) out.push({ id, to: c.phone, body, at: when, kind, ref }); };
+  const add = (id, c, body, when, kind, ref) => { when = daytime(when); if (c?.phone && Date.parse(when) > now - 60e3 && Date.parse(when) < now + 8 * 864e5) out.push({ id, to: c.phone, body, at: when, kind, ref }); };
   if (a.remind) for (const j of db.jobs) {
     if (j.status !== 'scheduled' || !j.date || j.date <= t || j.remindedAt || j.noRemind) continue;
     const c = cust(j.customerId);
@@ -4028,7 +4038,7 @@ function textingWizard() {
   const copy = (val, label = 'Copy') => `<button type="button" class="btn btn-sm js-wcopy" data-v="${esc(val)}">${icon('share')}${label}</button>`;
   const hook = hasServer ? serverBase() + '/twilio/inbound' : '';
   const twilioStep = `<li><div class="wz-h">Get a business texting number (Twilio)</div>
-      <div class="muted small">Sign up, then <b>buy a phone number</b> with SMS in your area (about $1.15 USD a month, plus about 1¢ a text). Add a payment method to upgrade from the free trial: trial accounts can only text numbers you verify. Then copy your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</div>
+      <div class="muted small">Sign up, then <b>buy a Canadian local number</b> with SMS in your area, e.g. 416 / 647 / 437 for Toronto (about $1.15 USD a month, plus about 1.5¢ a text including Canadian carrier fees). Texting Canadian customers from a Canadian number needs no extra registration; texting US numbers would need US “A2P 10DLC” registration in Twilio first. Add a payment method to upgrade from the free trial: trial accounts can only text numbers you verify. Then copy your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</div>
       <div class="row"><a class="btn btn-sm" href="https://www.twilio.com/try-twilio" target="_blank" rel="noopener">Create Twilio account ↗</a><a class="btn btn-sm" href="https://console.twilio.com/us1/develop/phone-numbers/manage/search?isoCountry=CA&capabilities[smsEnabled]=true" target="_blank" rel="noopener">Buy a number ↗</a></div></li>`;
   const body = hasServer ? `
     <p class="muted small" style="margin-top:0">Your server is already connected, so this is quick: give it your Twilio details, then tell Twilio where to send replies.</p>
@@ -4801,8 +4811,8 @@ function blastPeople(aud, tag = '') {
   const optedOut = list.filter(c => c.noPromo), reach = list.filter(c => !c.noPromo);
   return { send: reach.filter(c => c.phone), noPhone: reach.filter(c => !c.phone), optedOut };
 }
-const blastText = (body, c, optOut) =>
-  `${body.replace(/\{first\}/g, firstName(c.name)).replace(/\{business\}/g, db.settings.businessName || 'us')}${optOut ? '\nReply STOP to opt out.' : ''}`;
+const blastText = (body, c, optOut, fr = false) =>
+  `${body.replace(/\{first\}/g, firstName(c.name)).replace(/\{business\}/g, db.settings.businessName || 'us')}${optOut ? '\nReply STOP to opt out.' + (fr ? ' / Répondez ARRÊT pour vous désabonner.' : '') : ''}`;
 function blastForm() {
   const sms = serverHas('sms');
   modal({ title: 'Promo blast', wide: true, submitLabel: 'Review', body: `
@@ -4812,7 +4822,8 @@ function blastForm() {
       <div class="field full"><label>Message <span class="muted">· {first} becomes each customer’s first name</span></label>
         <textarea name="body" rows="5" required class="js-sms-body">Hi {first}! Spring special from {business}: 15% off window cleaning when you book before the end of the month. Reply YES and we’ll get you on the schedule.</textarea>
         <div class="muted small js-sms-count"></div></div>
-      <label class="check full"><input type="checkbox" name="optOut" checked> Add “Reply STOP to opt out.” (recommended, and required by Canada’s anti-spam law for promotions)</label>
+      <label class="check full"><input type="checkbox" name="optOut" checked> Add “Reply STOP to opt out.” (required by Canada’s anti-spam law, CASL, for promotions)</label>
+      <label class="check full"><input type="checkbox" name="optOutFr" ${db.settings.smsFrench ? 'checked' : ''}> Also in French: “Répondez ARRÊT pour vous désabonner.” (for Quebec / French-speaking customers)</label>
       ${sms ? '' : `<div class="field full"><label>How to send</label><select name="how">${opts([['phone', 'Text them one at a time from my phone'], ['email', 'Email everyone (BCC, so no one sees the others)']], 'phone')}</select></div>`}
     </div>
     <div class="blast-sum js-bsum"></div>
@@ -4827,7 +4838,7 @@ function blastForm() {
         $('.js-bsum', f).innerHTML = `<div class="pay-row"><span>Will receive it</span><b>${n} ${n === 1 ? 'person' : 'people'}</b></div>
           ${pp.optedOut.length ? `<div class="pay-row"><span>Skipped: asked not to get promotions</span><span>${pp.optedOut.length}</span></div>` : ''}
           ${how !== 'email' && pp.noPhone.length ? `<div class="pay-row"><span>Skipped: no phone number</span><span>${pp.noPhone.length}</span></div>` : ''}
-          <div class="muted small" style="margin-top:8px">Preview for ${esc(firstName(first.name))}:</div><div class="bubble out preview"><div class="bubble-text">${esc(blastText(f.body.value, first, f.optOut.checked))}</div></div>`;
+          <div class="muted small" style="margin-top:8px">Preview for ${esc(firstName(first.name))}:</div><div class="bubble out preview"><div class="bubble-text">${esc(blastText(f.body.value, first, f.optOut.checked, f.optOutFr.checked))}</div></div>`;
       };
       f.addEventListener('input', upd); f.addEventListener('change', upd); upd();
     },
@@ -4836,7 +4847,10 @@ function blastForm() {
       const people = how === 'email' ? pp.send.concat(pp.noPhone).filter(c => c.email) : pp.send;
       if (!people.length) { toast('No one to send to'); return false; }
       const blast = { id: uid(), at: new Date().toISOString(), body: d.body.trim(), audience, via: how, sent: 0, failed: 0, phones: people.map(c => digits10(c.phone)).filter(Boolean) };
-      const msgOf = c => blastText(blast.body, c, !!d.optOut);
+      if (!!d.optOutFr !== !!db.settings.smsFrench) { db.settings.smsFrench = !!d.optOutFr; save(); }
+      const msgOf = c => blastText(blast.body, c, !!d.optOut, !!d.optOutFr);
+      const hr = new Date().getHours();
+      if (how === 'sms' && (hr < 9 || hr >= 20) && !confirm(`It’s ${hr >= 20 ? 'evening' : 'early morning'}. Texting customers outside about 9 AM – 8 PM annoys people and carriers may flag it. Send anyway?`)) return false;
       if (how === 'sms') { if (!confirm(`Send this text to ${people.length} ${people.length === 1 ? 'person' : 'people'} now?`)) return false; setTimeout(() => runBlast(blast, people, msgOf), 50); return; }
       if (how === 'email') {
         const s = db.settings;
@@ -4959,7 +4973,7 @@ VIEWS.settings = () => {
     <div class="stripe-status">${serverHas('sms') ? `<span class="badge good">Texting on</span> Sending from <b>${esc(formatPhone(s.stripeStatus.features.smsFrom))}</b>` : stripeOn() ? '<span class="badge">Not set up</span> Your server is connected. Add Twilio to it (steps below).' : '<span class="badge">Not set up</span> Connect your server first (Settings → Plans & payments → Connect Stripe).'}</div>
     ${serverHas('sms') ? '' : `<div class="row" style="margin-top:12px">${btn('Turn on in-app texting', 'textingSetup', 'btn-primary btn-sm', 'type="button"', 'sms')}</div>`}
     <details style="margin-top:12px"><summary class="small"><b>Steps, written out</b></summary><ol class="small setup-steps">
-      <li>Create a <a href="https://www.twilio.com/try-twilio" target="_blank" rel="noopener">Twilio account</a> and buy a phone number with SMS in your area (about $1.15 USD a month, plus about 1¢ per text).</li>
+      <li>Create a <a href="https://www.twilio.com/try-twilio" target="_blank" rel="noopener">Twilio account</a> and buy a <b>Canadian local number</b> with SMS in your area, e.g. 416 / 647 / 437 for Toronto (about $1.15 USD a month, plus about 1.5¢ per text including Canadian carrier fees). No extra registration is needed to text Canadian customers.</li>
       <li>In Twilio, copy your <b>Account SID</b> and <b>Auth Token</b> (Console home page).</li>
       <li>In Cloudflare, open your <b>business-hub-server</b> Worker → Settings → Variables and Secrets. Add <code>TWILIO_ACCOUNT_SID</code> and <code>TWILIO_AUTH_TOKEN</code> as <b>Secrets</b>, and <code>TWILIO_FROM</code> as <b>Text</b> with your Twilio number like <code>+14165550100</code>. Deploy.</li>
       <li>In Twilio → Phone Numbers → your number → Messaging → “A message comes in”: Webhook, HTTP POST, this address:

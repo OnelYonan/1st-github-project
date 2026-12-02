@@ -83,7 +83,7 @@ Customers who saved cards in test mode need to save them again in live mode.
 
 Send texts and promo blasts from a business number inside the app, and see customers' replies in **Messages**. Without this, texts open your phone's Messages app ready to send (that still works fine).
 
-1. Create a [Twilio account](https://www.twilio.com/try-twilio) and buy a phone number with SMS (about $1.15 USD a month, plus about 1¢ per text).
+1. Create a [Twilio account](https://www.twilio.com/try-twilio) and buy a **Canadian local number** with SMS in your area, e.g. 416 / 647 / 437 for Toronto (about $1.15 USD a month, plus about 1.5¢ per text including Canadian carrier fees). Add a payment method: trial accounts can only text numbers you verify.
 2. In Twilio, copy your **Account SID** and **Auth Token** from the Console home page.
 3. In Cloudflare, open your Worker → **Settings → Variables and Secrets** and add:
 
@@ -96,7 +96,13 @@ Send texts and promo blasts from a business number inside the app, and see custo
 4. In Twilio → **Phone Numbers → your number → Messaging → A message comes in**, choose **Webhook**, **HTTP POST**, and paste `https://<your worker address>/twilio/inbound`. The app shows this address with a Copy button in **Settings → Messages**.
 5. In the app, **Settings → Messages → Check connection**. It should say **Texting on**.
 
-**Promotions and the law:** in Canada, CASL says you need consent before sending promotional texts, and an easy way to opt out. Blasts add “Reply STOP to opt out.” by default. Anyone who replies STOP, or that you mark **Don't send promotions** on their customer page, is skipped automatically.
+**Texting in Canada**
+
+- **Registration:** texting Canadian customers from a Canadian local number needs no extra registration. The US “A2P 10DLC” registration only matters if you text US phone numbers; register in Twilio (Messaging → Regulatory Compliance) before you do.
+- **Carrier filtering:** Canadian carriers filter business texts strictly. Texts that read like real messages from your business get through best. Avoid link shorteners (bit.ly etc.), ALL CAPS and spammy wording. The app's links are full addresses, which is what carriers prefer.
+- **Consent (CASL):** you need consent before sending promotional texts, and an easy way to opt out. Appointment reminders, quotes and invoices for work a customer asked for are fine. Blasts add “Reply STOP to opt out.” by default, with an option to add “Répondez ARRÊT pour vous désabonner.” for French-speaking customers.
+- **Opt-outs:** anyone who replies STOP, ARRÊT, DÉSABONNER (or similar), or that you mark **Don't send promotions** on their customer page, is skipped automatically.
+- **Time of day:** automatic texts only go out between 9 AM and 8 PM, and the app asks before sending a blast outside those hours.
 
 ## What else your server does
 

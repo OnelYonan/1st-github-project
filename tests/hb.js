@@ -199,6 +199,19 @@ const api = (path, body) => fetch(PAY + path, { method: body ? 'POST' : 'GET', h
   const [ics] = await Promise.all([page.waitForEvent('download', { timeout: 5000 }).catch(() => null), page.click('[data-act="exportIcs"]')]);
   check(!!ics && ics.suggestedFilename() === 'schedule.ics', 'schedule downloads for Google / Apple Calendar');
 
+  /* ---------- Canada texting (the app's own functions, read from its source) ---------- */
+  const SRC = require('fs').readFileSync(require('path').join(__dirname, '../js/app.js'), 'utf8');
+  const grab = re => { const m = SRC.match(re); if (!m) throw new Error('not found: ' + re); return m[0]; };
+  const ns = new Function(`const db = { settings: { businessName: 'O.Y Home Service' } }; const firstName = n => String(n).split(' ')[0];
+    ${grab(/const OPT_OUT_RE = .*\n/)}${grab(/const OPT_IN_RE = .*\n/)}${grab(/function daytime\(iso\) \{[\s\S]*?\n\}\n/)}${grab(/const blastText = [\s\S]*?;\n/)}
+    return { OPT_OUT_RE, OPT_IN_RE, daytime, blastText };`)();
+  check(['STOP', 'Arrêt', 'ARRÊT', 'désabonner', 'Stop.'].every(t => ns.OPT_OUT_RE.test(t)) && !ns.OPT_OUT_RE.test('stop by tomorrow?') && ns.OPT_IN_RE.test('Début'),
+    'French replies (ARRÊT, DÉSABONNER) count as opt-outs; DÉBUT opts back in');
+  const hr = h => { const d = new Date(); d.setHours(h, 30, 0, 0); return d; };
+  const L = new Date(ns.daytime(hr(22).toISOString())), E = new Date(ns.daytime(hr(6).toISOString())), M = new Date(ns.daytime(hr(13).toISOString()));
+  check(L.getHours() === 10 && L > hr(22) && E.getHours() === 9 && M.getHours() === 13, 'automatic texts are moved into 9 AM – 8 PM');
+  check(ns.blastText('Hi {first}', { name: 'Ana Lopez' }, true, true) === 'Hi Ana\nReply STOP to opt out. / Répondez ARRÊT pour vous désabonner.', 'blasts can add the French opt-out line');
+
   check(errors.length === 0, `no page errors ${errors.length ? JSON.stringify(errors.slice(0, 5)) : ''}`);
   await browser.close();
   console.log(failures.length ? `\n${failures.length} FAILED` : '\nAll Homebase-feature checks passed');
