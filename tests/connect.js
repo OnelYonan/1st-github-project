@@ -102,7 +102,8 @@ const mock = path => fetch(PAY + path, { method: path.includes('log') ? 'GET' : 
   await go('#/quotes/' + qid);
   check((await page.textContent('#main')).includes('Approved online') && await page.locator('.doc .sig-block svg').count() === 1, 'quote shows “Approved online” and the signature');
   await go('#/dashboard');
-  check((await page.textContent('.attn')).includes('approved quote'), 'dashboard says the approved quote needs scheduling');
+  if (await page.isVisible('.attn-rest > summary')) await page.click('.attn-rest > summary'); // extra items fold under "Show N more"
+  check((await page.locator('[data-dsec="attn"]').textContent()).includes('approved quote'), 'dashboard says the approved quote needs scheduling');
 
   /* ---------- request changes, without a server (link back) ---------- */
   await idb(`d.quotes.push({ id: 'qtest2', number: 'Q-9002', customerId: d.customers[1].id, date: '2026-11-20', status: 'sent', taxRate: 13, items: [{ desc: 'Screens', qty: 4, price: 10, taxable: true }] });
@@ -166,6 +167,7 @@ const mock = path => fetch(PAY + path, { method: path.includes('log') ? 'GET' : 
     const m = d.customers.find(x => x.name === 'Maria Rossi'), k = d.customers.find(x => x.name === 'Kevin O’Brien') || d.customers[3];
     d.jobs.push({ id: 'rem1', customerId: m.id, title: 'Window cleaning', date: local, start: '09:30', status: 'scheduled', items: [] }, { id: 'rem2', customerId: k.id, title: 'Gutters', date: local, start: '13:00', status: 'scheduled', items: [] }); void ds;`);
   await go('#/dashboard');
+  if (await page.isVisible('.attn-rest > summary')) await page.click('.attn-rest > summary');
   const remRow = page.locator('.attn [data-act="sendReminders"]:visible').first();
   check(await remRow.count() === 1 && (await remRow.textContent()).includes('Remind 2 customers'), 'dashboard offers to remind tomorrow’s customers');
   const smsBefore = (await mock('/__mock/sms-log')).length;
@@ -184,6 +186,7 @@ const mock = path => fetch(PAY + path, { method: path.includes('log') ? 'GET' : 
   check(listed >= 1 && od.length === listed && od.every(m => m.Body.includes('https://checkout.stripe.com/')), `overdue reminders sent to ${od.length} customers, each with a pay-online link`);
   void overdueN;
   await go('#/dashboard');
+  if (await page.isVisible('.attn-rest > summary')) await page.click('.attn-rest > summary');
   const fq = page.locator('.attn [data-act="followQuotes"]:visible').first();
   if (await fq.count()) {
     const s2 = (await mock('/__mock/sms-log')).length;
